@@ -11,11 +11,15 @@ import { isGroqLive, getGroqModel } from "@/lib/ai/groq";
 import { isJinaLive, getJinaModel } from "@/lib/ai/jina";
 import { isGeminiLive } from "@/lib/ai/gemini";
 
+export const dynamic = "force-dynamic";
+export const revalidate = 0;
+
 export async function GET() {
   const supabaseConfigured = isSupabaseAdminConfigured();
   let schemaInitialized = false;
   let documentsBucketReady = false;
   let dbError: string | null = null;
+  let storageError: string | null = null;
 
   if (supabaseConfigured) {
     try {
@@ -27,10 +31,16 @@ export async function GET() {
         dbError = error.message;
       }
 
-      const { data: buckets } = await admin.storage.listBuckets();
-      documentsBucketReady = Boolean(buckets?.some((b) => b.name === "documents"));
+      const { data: buckets, error: bucketsError } = await admin.storage.listBuckets();
+      if (bucketsError) {
+        storageError = bucketsError.message;
+      } else {
+        documentsBucketReady = Boolean(buckets?.some((b) => b.name === "documents"));
+      }
     } catch (err: any) {
-      dbError = err?.message || String(err);
+      const msg = err?.message || String(err);
+      dbError = dbError || msg;
+      storageError = storageError || msg;
     }
   }
 
@@ -49,6 +59,7 @@ export async function GET() {
     },
     storage: {
       documentsBucketReady,
+      error: storageError,
     },
     ai: {
       llmProvider: groqLive ? "groq" : geminiLive ? "gemini" : "offline_mock",
