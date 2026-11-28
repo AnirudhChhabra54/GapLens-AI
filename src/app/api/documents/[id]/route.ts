@@ -7,6 +7,7 @@
 import { NextResponse } from "next/server";
 import { getSupabaseAdmin, isSupabaseAdminConfigured } from "@/lib/supabase/admin";
 import { authorizeWorkspace } from "@/lib/supabase/auth";
+import { isOwnedStoragePath } from "@/lib/supabase/storage-path";
 import { isMissingSchemaError } from "@/lib/supabase/errors";
 
 export async function DELETE(
@@ -41,12 +42,13 @@ export async function DELETE(
 
     const admin = getSupabaseAdmin();
 
-    // 1. Fetch document to check existence and retrieve storage path
+    // 1. Fetch document to check existence, ownership, and retrieve storage path
     const { data: document, error: fetchErr } = await admin
       .from("documents")
-      .select("id, storage_path, workspace_id")
+      .select("id, user_id, storage_path, workspace_id")
       .eq("id", documentId)
       .eq("workspace_id", workspaceId)
+      .eq("user_id", auth.userId)
       .maybeSingle();
 
     if (fetchErr) {
@@ -71,8 +73,8 @@ export async function DELETE(
       );
     }
 
-    // 2. Delete storage file if path exists
-    if (document.storage_path) {
+    // 2. Delete storage file if path exists and belongs strictly to this user/workspace
+    if (document.storage_path && isOwnedStoragePath(document.storage_path, auth.userId, workspaceId)) {
       try {
         await admin.storage.from("documents").remove([document.storage_path]);
       } catch (storageErr) {
@@ -80,16 +82,25 @@ export async function DELETE(
       }
     }
 
-    // 3. Remove dependent chunks and paper questions
-    await admin.from("document_chunks").delete().eq("document_id", documentId);
-    await admin.from("paper_questions").delete().eq("document_id", documentId);
+    // 3. Remove dependent chunks and paper questions scoped to workspace
+    await admin
+      .from("document_chunks")
+      .delete()
+      .eq("document_id", documentId)
+      .eq("workspace_id", workspaceId);
+    await admin
+      .from("paper_questions")
+      .delete()
+      .eq("document_id", documentId)
+      .eq("workspace_id", workspaceId);
 
     // 4. Delete the document record
     const { error: deleteErr } = await admin
       .from("documents")
       .delete()
       .eq("id", documentId)
-      .eq("workspace_id", workspaceId);
+      .eq("workspace_id", workspaceId)
+      .eq("user_id", auth.userId);
 
     if (deleteErr) {
       return NextResponse.json(

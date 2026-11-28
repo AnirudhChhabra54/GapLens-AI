@@ -8,6 +8,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { getSupabaseAdmin, isSupabaseAdminConfigured } from "@/lib/supabase/admin";
 import { authorizeWorkspace } from "@/lib/supabase/auth";
+import { isOwnedStoragePath } from "@/lib/supabase/storage-path";
 import { isMissingSchemaError } from "@/lib/supabase/errors";
 import { checkRateLimit, rateLimitExceededResponse } from "@/lib/rate-limit";
 import { parsePdfBuffer } from "@/lib/rag/pdf-parser";
@@ -93,9 +94,23 @@ export async function POST(
 
     const document = doc as DocumentRow;
 
+    if (document.user_id && document.user_id !== auth.userId) {
+      return NextResponse.json(
+        { error: "You do not have access to this document." },
+        { status: 403 }
+      );
+    }
+
     // 2. Obtain file buffer
     let buffer: Buffer;
     if (document.storage_path) {
+      if (!isOwnedStoragePath(document.storage_path, auth.userId, workspaceId)) {
+        return NextResponse.json(
+          { error: "Invalid or unauthorized storage path for this workspace." },
+          { status: 403 }
+        );
+      }
+
       const { data: fileData, error: downloadErr } = await admin.storage
         .from("documents")
         .download(document.storage_path);
@@ -192,9 +207,7 @@ export async function POST(
       console.warn("[Reindex] Embedding fallback notice:", embErr);
     }
 
-    // 7. Clear old chunks and insert newly processed chunks
-    await admin.from("document_chunks").delete().eq("document_id", documentId);
-
+    // 7. Crash-safe reindex: insert new version chunks BEFORE deleting old version chunks
     const nextIndexVersion = (document.index_version || 1) + 1;
 
     const chunkRows = chunks.map((c, idx) => {
@@ -207,15 +220,13 @@ export async function POST(
         id: crypto.randomUUID(),
         document_id: documentId,
         workspace_id: workspaceId,
-        user_id: document.user_id || "00000000-0000-0000-0000-000000000001",
+        user_id: auth.userId,
         chunk_index: c.chunkIndex,
         index_version: nextIndexVersion,
         page_start: c.pageStart,
         page_end: c.pageEnd,
         section_heading: c.sectionHeading || null,
         content: c.content,
-        token_count: c.tokenCount,
-        char_count: c.content.length,
         embedding: emb.embedding as unknown as string,
         embedding_model: emb.model,
         embedding_dimensions: emb.dimensions,
@@ -239,6 +250,13 @@ export async function POST(
       );
     }
 
+    // Clear any partial leftover chunks for nextIndexVersion (retry idempotency)
+    await admin
+      .from("document_chunks")
+      .delete()
+      .eq("document_id", documentId)
+      .eq("index_version", nextIndexVersion);
+
     const { error: chunkInsertErr } = await admin
       .from("document_chunks")
       .insert(chunkRows as any);
@@ -258,6 +276,13 @@ export async function POST(
         { status: 500 }
       );
     }
+
+    // Delete older chunk versions only after the new version insert succeeded
+    await admin
+      .from("document_chunks")
+      .delete()
+      .eq("document_id", documentId)
+      .neq("index_version", nextIndexVersion);
 
     // 8. Update document status to indexed
     const { data: updatedDoc, error: updateErr } = await admin

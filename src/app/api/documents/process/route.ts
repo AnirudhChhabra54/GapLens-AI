@@ -9,6 +9,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { getSupabaseAdmin, isSupabaseAdminConfigured } from "@/lib/supabase/admin";
 import { authorizeWorkspace } from "@/lib/supabase/auth";
+import { isOwnedStoragePath } from "@/lib/supabase/storage-path";
 import { checkRateLimit, rateLimitExceededResponse } from "@/lib/rate-limit";
 import {
   isMissingSchemaError,
@@ -69,6 +70,8 @@ export async function POST(request: Request) {
     let filename = clientFilename || "uploaded_document.pdf";
     let workspaceId = clientWorkspaceId || "10000000-0000-0000-0000-000000000001";
     let userId = "00000000-0000-0000-0000-000000000001";
+    let existingDocUserId: string | null = null;
+    let existingDocStoragePath: string | null = null;
     let storagePath: string | null = clientStoragePath || null;
     let docType: DocumentType = clientDocType || "material";
 
@@ -83,8 +86,10 @@ export async function POST(request: Request) {
       if (doc) {
         filename = doc.filename || filename;
         workspaceId = doc.workspace_id || workspaceId;
+        existingDocUserId = doc.user_id || null;
+        existingDocStoragePath = doc.storage_path || null;
         userId = doc.user_id || userId;
-        storagePath = doc.storage_path || storagePath;
+        storagePath = existingDocStoragePath || storagePath;
         docType = (doc.doc_type as DocumentType) || docType;
       } else if (fetchErr && !fileBase64 && !ocrText?.trim() && !storagePath) {
         // Document not found and no recoverable payload (uploaded file, OCR text, or storage path).
@@ -109,17 +114,34 @@ export async function POST(request: Request) {
       return rateLimitExceededResponse(rl.retryAfterSeconds);
     }
 
-    if (auth.userId) {
-      userId = auth.userId;
-    }
-
     const persistToDb = isLiveDb && !auth.isDemo;
-    if (persistToDb && auth.userId !== userId) {
+    if (persistToDb && existingDocUserId && existingDocUserId !== auth.userId) {
       return NextResponse.json(
         { error: "You do not have access to this document." },
         { status: 403 }
       );
     }
+
+    if (existingDocStoragePath) {
+      storagePath = existingDocStoragePath;
+    }
+
+    if (persistToDb && storagePath && !isOwnedStoragePath(storagePath, auth.userId, workspaceId)) {
+      return NextResponse.json(
+        { error: "Invalid or unauthorized storage path for this workspace." },
+        { status: 403 }
+      );
+    }
+
+    if (auth.userId) {
+      userId = auth.userId;
+    }
+
+    // The service-role client may only read Storage for a real (non-demo) user and
+    // only inside that user's own `<userId>/<workspaceId>/` prefix. The public demo
+    // workspace never reads Storage (it must send the file or OCR text inline).
+    const mayReadStorage =
+      !!storagePath && isLiveDb && !auth.isDemo && isOwnedStoragePath(storagePath, auth.userId, workspaceId);
 
     // Helper to update status in DB
     const updateDocumentStatus = async (
@@ -159,7 +181,7 @@ export async function POST(request: Request) {
     let pdfBuffer: Buffer;
     if (ocrText && ocrText.trim().length > 0) {
       pdfBuffer = Buffer.from(ocrText, "utf-8");
-    } else if (persistToDb && storagePath) {
+    } else if (mayReadStorage && storagePath) {
       const { data: fileData, error: downloadErr } = await admin.storage
         .from("documents")
         .download(storagePath);
@@ -182,7 +204,7 @@ export async function POST(request: Request) {
       // Clean possible data URI scheme prefix (e.g. data:application/pdf;base64,)
       const cleanBase64 = fileBase64.includes(",") ? fileBase64.split(",")[1] : fileBase64;
       pdfBuffer = Buffer.from(cleanBase64, "base64");
-    } else if (storagePath && isLiveDb) {
+    } else if (mayReadStorage && storagePath) {
       const { data: fileData, error: downloadErr } = await admin.storage
         .from("documents")
         .download(storagePath);
