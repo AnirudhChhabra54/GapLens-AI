@@ -8,6 +8,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { getSupabaseAdmin, isSupabaseAdminConfigured } from "@/lib/supabase/admin";
 import { authorizeWorkspace } from "@/lib/supabase/auth";
+import { isOwnedStoragePath } from "@/lib/supabase/storage-path";
 import { isMissingSchemaError } from "@/lib/supabase/errors";
 import { DEMO_WORKSPACE } from "@/lib/demo/os-cs301-fixture";
 
@@ -74,6 +75,7 @@ export async function PATCH(
       .from("workspaces")
       .update(updatePayload as any)
       .eq("id", workspaceId)
+      .eq("user_id", auth.userId)
       .select()
       .single();
 
@@ -105,6 +107,95 @@ export async function PATCH(
   } catch (err: any) {
     return NextResponse.json(
       { error: "Internal workspace update error", details: err?.message || String(err) },
+      { status: 500 }
+    );
+  }
+}
+
+export async function DELETE(
+  _request: Request,
+  { params }: { params: { id: string } }
+) {
+  try {
+    const workspaceId = params.id;
+
+    if (workspaceId === DEMO_WORKSPACE.id) {
+      return NextResponse.json(
+        { error: "The sample course workspace cannot be deleted." },
+        { status: 400 }
+      );
+    }
+
+    const auth = await authorizeWorkspace(workspaceId);
+    if (!auth.ok) {
+      return NextResponse.json({ error: auth.error }, { status: auth.status });
+    }
+
+    if (!isSupabaseAdminConfigured()) {
+      return NextResponse.json({
+        success: true,
+        workspaceId,
+        isOffline: true,
+      });
+    }
+
+    const admin = getSupabaseAdmin();
+
+    // Best-effort cleanup of owned Storage objects before cascading workspace delete
+    const { data: docs, error: docsErr } = await admin
+      .from("documents")
+      .select("storage_path")
+      .eq("workspace_id", workspaceId)
+      .eq("user_id", auth.userId);
+
+    if (docsErr && !isMissingSchemaError(docsErr)) {
+      return NextResponse.json(
+        { error: "Failed to verify workspace documents", details: docsErr.message },
+        { status: 500 }
+      );
+    }
+
+    if (!docsErr && Array.isArray(docs) && docs.length > 0) {
+      const ownedPaths = docs
+        .map((d) => d.storage_path)
+        .filter((p): p is string => isOwnedStoragePath(p, auth.userId, workspaceId));
+
+      if (ownedPaths.length > 0) {
+        try {
+          await admin.storage.from("documents").remove(ownedPaths);
+        } catch (storageErr) {
+          console.warn("[Workspace Delete] Storage removal notice:", storageErr);
+        }
+      }
+    }
+
+    const { error: deleteErr } = await admin
+      .from("workspaces")
+      .delete()
+      .eq("id", workspaceId)
+      .eq("user_id", auth.userId);
+
+    if (deleteErr) {
+      if (isMissingSchemaError(deleteErr)) {
+        return NextResponse.json({
+          success: true,
+          workspaceId,
+          isOffline: true,
+        });
+      }
+      return NextResponse.json(
+        { error: "Failed to delete workspace", details: deleteErr.message },
+        { status: 500 }
+      );
+    }
+
+    return NextResponse.json({
+      success: true,
+      workspaceId,
+    });
+  } catch (err: any) {
+    return NextResponse.json(
+      { error: "Internal workspace delete error", details: err?.message || String(err) },
       { status: 500 }
     );
   }
