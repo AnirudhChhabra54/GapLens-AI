@@ -8,7 +8,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { getSupabaseAdmin, isSupabaseAdminConfigured } from "@/lib/supabase/admin";
 import { getAuthenticatedUserId } from "@/lib/supabase/auth";
-import { isMissingSchemaError } from "@/lib/supabase/errors";
+import { isMissingSchemaError, schemaMissingPayload } from "@/lib/supabase/errors";
 import { DEMO_WORKSPACE } from "@/lib/demo/os-cs301-fixture";
 
 const CreateWorkspaceSchema = z.object({
@@ -84,6 +84,15 @@ export async function POST(request: Request) {
 
     const { title, description, examDate, dailyStudyMinutes } = parsed.data;
     const authUserId = await getAuthenticatedUserId();
+    const isLiveConfigured = isSupabaseAdminConfigured();
+
+    if (isLiveConfigured && !authUserId) {
+      return NextResponse.json(
+        { error: "Authentication required to create a workspace." },
+        { status: 401 }
+      );
+    }
+
     const userId = authUserId || "00000000-0000-0000-0000-000000000001";
     const now = new Date().toISOString();
 
@@ -98,7 +107,7 @@ export async function POST(request: Request) {
       updated_at: now,
     };
 
-    if (!authUserId || !isSupabaseAdminConfigured()) {
+    if (!authUserId || !isLiveConfigured) {
       return NextResponse.json({
         success: true,
         workspace: newWorkspace,
@@ -115,11 +124,8 @@ export async function POST(request: Request) {
 
     if (error) {
       if (isMissingSchemaError(error)) {
-        return NextResponse.json({
-          success: true,
-          workspace: newWorkspace,
-          isOffline: true,
-        });
+        // Never report a course as created when nothing was saved.
+        return NextResponse.json(schemaMissingPayload(), { status: 503 });
       }
       return NextResponse.json(
         { error: "Failed to create workspace", details: error.message },

@@ -69,8 +69,10 @@ export async function authorizeWorkspace(workspaceId: string): Promise<Authoriza
     .maybeSingle();
 
   if (error) {
+    // Fail closed: if ownership cannot be verified (schema missing, migration in
+    // progress or stale schema cache), never authorize access to the workspace.
     if (isMissingSchemaError(error)) {
-      return { ok: true, userId, isDemo: false };
+      return { ok: false, status: 503, error: SCHEMA_MISSING_MESSAGE };
     }
     return { ok: false, status: 500, error: "Unable to verify workspace ownership." };
   }
@@ -102,7 +104,7 @@ export async function verifyQuizQuestionOwnership(params: {
 
   if (quizError) {
     if (isMissingSchemaError(quizError)) {
-      return { ok: true };
+      return { ok: false, status: 503, error: SCHEMA_MISSING_MESSAGE };
     }
     return { ok: false, status: 500, error: "Unable to verify quiz ownership." };
   }
@@ -118,7 +120,7 @@ export async function verifyQuizQuestionOwnership(params: {
 
   if (questionError) {
     if (isMissingSchemaError(questionError)) {
-      return { ok: true };
+      return { ok: false, status: 503, error: SCHEMA_MISSING_MESSAGE };
     }
     return { ok: false, status: 500, error: "Unable to verify quiz questions." };
   }
