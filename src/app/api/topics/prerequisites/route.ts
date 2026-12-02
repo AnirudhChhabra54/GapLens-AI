@@ -8,13 +8,22 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { getSupabaseAdmin, isSupabaseAdminConfigured } from "@/lib/supabase/admin";
 import { authorizeWorkspace } from "@/lib/supabase/auth";
-import { isMissingSchemaError } from "@/lib/supabase/errors";
+import { isMissingSchemaError, SCHEMA_MISSING_MESSAGE } from "@/lib/supabase/errors";
+import { wouldCreateCycle } from "@/lib/algorithms/prerequisite-graph";
 
 const AddPrerequisiteSchema = z.object({
   workspaceId: z.string().uuid("Invalid workspace ID"),
   topicId: z.string().min(1),
   prerequisiteTopicId: z.string().min(1),
   rationale: z.string().optional(),
+  existingEdges: z
+    .array(
+      z.object({
+        topic_id: z.string(),
+        prerequisite_topic_id: z.string(),
+      })
+    )
+    .optional(),
 });
 
 export async function POST(request: Request) {
@@ -29,7 +38,7 @@ export async function POST(request: Request) {
       );
     }
 
-    const { workspaceId, topicId, prerequisiteTopicId, rationale } = parsed.data;
+    const { workspaceId, topicId, prerequisiteTopicId, rationale, existingEdges } = parsed.data;
 
     if (topicId === prerequisiteTopicId) {
       return NextResponse.json(
@@ -41,6 +50,58 @@ export async function POST(request: Request) {
     const auth = await authorizeWorkspace(workspaceId);
     if (!auth.ok) {
       return NextResponse.json({ error: auth.error }, { status: auth.status });
+    }
+
+    let workspaceEdges: Array<{ topic_id: string; prerequisite_topic_id: string }> =
+      existingEdges || [];
+
+    if (!auth.isDemo && isSupabaseAdminConfigured()) {
+      const admin = getSupabaseAdmin();
+      const { data: matchedTopics, error: topicCheckErr } = await admin
+        .from("topics")
+        .select("id")
+        .eq("workspace_id", workspaceId)
+        .in("id", [topicId, prerequisiteTopicId]);
+
+      if (topicCheckErr) {
+        // Fail closed: never create an edge whose topics could not be verified.
+        return NextResponse.json(
+          isMissingSchemaError(topicCheckErr)
+            ? { error: SCHEMA_MISSING_MESSAGE }
+            : { error: "Failed to verify topic ownership.", details: topicCheckErr.message },
+          { status: isMissingSchemaError(topicCheckErr) ? 503 : 500 }
+        );
+      }
+
+      if (!topicCheckErr) {
+        const distinctIds = new Set((matchedTopics || []).map((t) => t.id));
+        if (distinctIds.size < 2) {
+          return NextResponse.json(
+            { error: "One or both topics were not found in this workspace." },
+            { status: 404 }
+          );
+        }
+      }
+
+      const { data: liveEdges, error: edgesErr } = await admin
+        .from("topic_prerequisites")
+        .select("topic_id, prerequisite_topic_id")
+        .eq("workspace_id", workspaceId);
+      if (!edgesErr && Array.isArray(liveEdges)) {
+        workspaceEdges = liveEdges;
+      } else if (edgesErr && !isMissingSchemaError(edgesErr)) {
+        return NextResponse.json(
+          { error: "Failed to validate existing prerequisites.", details: edgesErr.message },
+          { status: 500 }
+        );
+      }
+    }
+
+    if (wouldCreateCycle(workspaceEdges, topicId, prerequisiteTopicId)) {
+      return NextResponse.json(
+        { error: "Adding this prerequisite would create a circular dependency." },
+        { status: 400 }
+      );
     }
 
     const edge = {

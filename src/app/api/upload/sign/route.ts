@@ -60,6 +60,7 @@ export async function POST(request: Request) {
     const storagePath = `${userId}/${workspaceId}/${Date.now()}_${sanitizedFilename}`;
 
     let uploadUrl: string;
+    let uploadToken: string | null = null;
     let documentId: string = crypto.randomUUID();
 
     if (isSupabaseAdminConfigured() && !auth.isDemo) {
@@ -104,6 +105,7 @@ export async function POST(request: Request) {
       }
 
       uploadUrl = uploadData.signedUrl;
+      uploadToken = uploadData.token ?? null;
 
       // Insert record into documents table with status 'uploaded'
       const { data: docRow, error: docError } = await admin
@@ -134,6 +136,7 @@ export async function POST(request: Request) {
           return NextResponse.json({
             success: true,
             uploadUrl,
+            uploadToken,
             storagePath,
             documentId,
             bucket: "documents",
@@ -162,6 +165,7 @@ export async function POST(request: Request) {
       isDemo: auth.isDemo,
       documentId,
       uploadUrl,
+      uploadToken,
       storagePath,
       bucket: "documents",
       maxSizeBytes: MAX_UPLOAD_BYTES,
