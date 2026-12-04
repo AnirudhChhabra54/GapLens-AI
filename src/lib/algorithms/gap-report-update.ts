@@ -1,15 +1,48 @@
 // ==============================================================================
 // GapLens AI — Merge New Assessment Evidence Into the Gap Report
 // Pure state transform used by the client workspace context so a submitted
-// retest immediately updates mastery, readiness, and blind-spot insight.
+// retest immediately updates mastery, readiness, open blind spots, AND the
+// cumulative calibration ledger from one canonical deduplicated answer history.
 // ==============================================================================
 
-import type { BlindSpotItem, GapReportData } from "@/types/assessment";
-import type { AssessmentTopicResult } from "@/types/assessment";
+import type {
+  AssessmentTopicResult,
+  BlindSpotItem,
+  GapReportData,
+  RecordedAnswerEntry,
+} from "@/types/assessment";
+import { computeConfidenceMetrics, type EvaluatedAnswerInput } from "@/lib/algorithms/blind-spots";
+
+const EMPTY_CITATION = {
+  chunkId: "unavailable",
+  documentId: "",
+  documentName: "Recorded assessment",
+  docType: "material" as const,
+  pageStart: 1,
+  pageEnd: 1,
+  sectionHeading: null,
+  quote: null,
+  isQuoteVerified: false,
+};
+
+function mergeAnswerHistory(
+  existing: RecordedAnswerEntry[],
+  incoming: RecordedAnswerEntry[]
+): RecordedAnswerEntry[] {
+  const byId = new Map<string, RecordedAnswerEntry>();
+  for (const entry of existing) {
+    byId.set(entry.id, entry);
+  }
+  for (const entry of incoming) {
+    byId.set(entry.id, entry);
+  }
+  return Array.from(byId.values()).sort((a, b) => a.answeredAt.localeCompare(b.answeredAt));
+}
 
 export function mergeAssessmentIntoGapReport(
   prevReport: GapReportData,
-  results: AssessmentTopicResult[]
+  results: AssessmentTopicResult[],
+  newAnswers: RecordedAnswerEntry[] = []
 ): GapReportData {
   const resultMap = new Map(results.map((result) => [result.topicId, result]));
 
@@ -61,8 +94,9 @@ export function mergeAssessmentIntoGapReport(
   const readinessScore = Number(((coveragePercentage / 100) * averageMastery).toFixed(1));
   const isDataSufficient = assessedTopicsCount >= 2;
 
-  // Replace prior blind spots for every topic assessed in this submission.
-  // A corrected retest removes the stale misconception; a new error adds one.
+  // Open high-confidence mistakes reflect the latest assessment per topic:
+  // a corrected retest clears the topic's open misconception while the
+  // cumulative answer history ledger below retains the historical record.
   const assessedTopicIds = new Set(results.map((result) => result.topicId));
   const retainedItems = prevReport.blindSpots.items.filter(
     (item) => !assessedTopicIds.has(item.topicId)
@@ -91,9 +125,30 @@ export function mergeAssessmentIntoGapReport(
     citation: item.citation,
   }));
 
+  const mergedHistory = mergeAnswerHistory(prevReport.answerHistory || [], newAnswers);
+  const nextCalibration =
+    mergedHistory.length > 0
+      ? computeConfidenceMetrics(
+          mergedHistory.map(
+            (entry): EvaluatedAnswerInput => ({
+              topicId: entry.topicId,
+              topicTitle: entry.topicTitle,
+              questionId: entry.questionId,
+              questionText: "Recorded attempt",
+              studentResponse: "",
+              correctAnswer: "",
+              confidence: entry.confidence,
+              score: entry.score,
+              citation: EMPTY_CITATION,
+            })
+          )
+        )
+      : prevReport.blindSpots.calibration;
+
   return {
     ...prevReport,
     topics: updatedTopics,
+    answerHistory: mergedHistory,
     readiness: {
       ...prevReport.readiness,
       readinessScore,
@@ -111,6 +166,7 @@ export function mergeAssessmentIntoGapReport(
       totalBlindSpots: mergedItems.length,
       highRiskTopics,
       items: mergedItems,
+      calibration: nextCalibration,
     },
     urgentActions,
     generatedAt: new Date().toISOString(),

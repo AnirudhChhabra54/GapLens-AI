@@ -112,8 +112,10 @@ export function computeConfidenceMetrics(
 ): ConfidenceCalibrationMetrics {
   let highConfidenceAttempts = 0;
   let highConfidenceIncorrect = 0;
+  let alignedMasteryCount = 0;
   let lowConfidenceAttempts = 0;
   let lowConfidenceCorrect = 0;
+  let knownGapCount = 0;
 
   const perTopic = new Map<
     string,
@@ -133,12 +135,20 @@ export function computeConfidenceMetrics(
     if (ans.confidence === "high") {
       highConfidenceAttempts += 1;
       stats.highConfidenceCount += 1;
-      if (!isCorrect) highConfidenceIncorrect += 1;
+      if (!isCorrect) {
+        highConfidenceIncorrect += 1;
+      } else {
+        alignedMasteryCount += 1;
+      }
     }
     if (ans.confidence === "low") {
       lowConfidenceAttempts += 1;
       stats.lowConfidenceCount += 1;
-      if (isCorrect) lowConfidenceCorrect += 1;
+      if (isCorrect) {
+        lowConfidenceCorrect += 1;
+      } else {
+        knownGapCount += 1;
+      }
     }
 
     perTopic.set(ans.topicId, stats);
@@ -150,11 +160,15 @@ export function computeConfidenceMetrics(
   return {
     totalAnswers: answers.length,
     highConfidenceAttempts,
+    highConfidenceTotal: highConfidenceAttempts,
     highConfidenceIncorrect,
     highConfidenceErrorRate: ratio(highConfidenceIncorrect, highConfidenceAttempts),
     lowConfidenceAttempts,
+    lowConfidenceTotal: lowConfidenceAttempts,
     lowConfidenceCorrect,
     lowConfidenceCorrectRate: ratio(lowConfidenceCorrect, lowConfidenceAttempts),
+    alignedMasteryCount,
+    knownGapCount,
     sampleSufficient: answers.length >= minimumSample,
     topicSampleCounts: Array.from(perTopic.entries()).map(([topicId, stats]) => ({
       topicId,

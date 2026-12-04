@@ -97,11 +97,15 @@ export interface BlindSpotItem {
 export interface ConfidenceCalibrationMetrics {
   totalAnswers: number;
   highConfidenceAttempts: number;
+  highConfidenceTotal?: number;
   highConfidenceIncorrect: number;
   highConfidenceErrorRate: number;
   lowConfidenceAttempts: number;
+  lowConfidenceTotal?: number;
   lowConfidenceCorrect: number;
   lowConfidenceCorrectRate: number;
+  alignedMasteryCount?: number;
+  knownGapCount?: number;
   sampleSufficient: boolean;
   topicSampleCounts: Array<{
     topicId: string;
@@ -140,6 +144,18 @@ export interface AssessmentTopicResult {
   blindSpot?: BlindSpotItem;
 }
 
+export interface RecordedAnswerEntry {
+  id: string;
+  topicId: string;
+  topicTitle: string;
+  questionId: string;
+  confidence: ConfidenceLevel;
+  score: number;
+  isCorrect: boolean;
+  isBlindSpot: boolean;
+  answeredAt: string;
+}
+
 export interface GapReportData {
   workspaceId: string;
   workspaceTitle: string;
@@ -148,6 +164,7 @@ export interface GapReportData {
   readiness: ReadinessMetrics;
   blindSpots: BlindSpotSummary;
   topics: TopicMastery[];
+  answerHistory?: RecordedAnswerEntry[];
   topicBreakdown?: any[];
   urgentActions?: any[];
   generatedAt?: string;

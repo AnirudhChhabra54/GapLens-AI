@@ -12,7 +12,7 @@ import { authorizeWorkspace } from "@/lib/supabase/auth";
 import { isMissingSchemaError } from "@/lib/supabase/errors";
 import { aggregateBlindSpots, type EvaluatedAnswerInput } from "@/lib/algorithms/blind-spots";
 import { reconstructMasteryFromAttempts } from "@/lib/algorithms/mastery";
-import type { TopicMastery, GapReportData, ReadinessMetrics } from "@/types/assessment";
+import type { TopicMastery, GapReportData, ReadinessMetrics, RecordedAnswerEntry } from "@/types/assessment";
 import type { PinnedCitation } from "@/types/rag";
 import {
   DEMO_WORKSPACE,
@@ -257,6 +257,24 @@ export async function GET(request: Request) {
       citation: bs.citation,
     }));
 
+    const answerHistory: RecordedAnswerEntry[] = answers.map((a, idx) => {
+      const t = topicMap.get(a.topic_id);
+      const score = a.score ?? 0;
+      const confidence = a.confidence || "medium";
+      const isCorrect = Boolean(a.is_correct || score >= 0.7);
+      return {
+        id: a.id || `${a.quiz_id || "quiz"}:${a.quiz_question_id || a.question_id || idx}`,
+        topicId: a.topic_id,
+        topicTitle: t?.title || "Topic",
+        questionId: a.quiz_question_id || a.question_id || `q-${idx}`,
+        confidence,
+        score,
+        isCorrect,
+        isBlindSpot: confidence === "high" && score < 0.5,
+        answeredAt: a.answered_at || new Date().toISOString(),
+      };
+    });
+
     const gapReport: GapReportData = {
       workspaceId,
       workspaceTitle: workspace.title || "Operating Systems (CS-301)",
@@ -265,6 +283,7 @@ export async function GET(request: Request) {
       readiness,
       blindSpots,
       topics: topicMasteries,
+      answerHistory,
       urgentActions,
       generatedAt: new Date().toISOString(),
     };

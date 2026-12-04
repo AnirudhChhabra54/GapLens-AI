@@ -1,11 +1,76 @@
 // ==============================================================================
 // GapLens AI — Client-Safe Demo Gap Report
 // This module intentionally contains no answer keys, model answers, or
-// explanations. It renders the pre-assessment demo state only. The full,
-// attempt-backed report is fetched from the server after an assessment.
+// explanations. It renders the pre-assessment demo state using one canonical
+// client-safe answer history so calibration metrics and open blind spots agree.
 // ==============================================================================
 
-import type { GapReportData } from "@/types/assessment";
+import type { GapReportData, RecordedAnswerEntry } from "@/types/assessment";
+import { computeConfidenceMetrics, type EvaluatedAnswerInput } from "@/lib/algorithms/blind-spots";
+
+export const CLIENT_DEMO_ANSWER_HISTORY: RecordedAnswerEntry[] = [
+  {
+    id: "90000000-0000-0000-0000-000000000001",
+    topicId: "40000000-0000-0000-0000-000000000005",
+    topicTitle: "Peterson's Algorithm & Modern Multicore Reordering",
+    questionId: "80000000-0000-0000-0000-000000000001",
+    confidence: "high",
+    score: 0.0,
+    isCorrect: false,
+    isBlindSpot: true,
+    answeredAt: "2026-11-16T10:10:00.000Z",
+  },
+  {
+    id: "90000000-0000-0000-0000-000000000002",
+    topicId: "40000000-0000-0000-0000-000000000002",
+    topicTitle: "Multi-Level Paging & TLB Translation Misses",
+    questionId: "80000000-0000-0000-0000-000000000002",
+    confidence: "high",
+    score: 0.33,
+    isCorrect: false,
+    isBlindSpot: true,
+    answeredAt: "2026-11-16T10:24:00.000Z",
+  },
+  {
+    id: "90000000-0000-0000-0000-000000000003",
+    topicId: "40000000-0000-0000-0000-000000000006",
+    topicTitle: "Deadlock Avoidance & Banker's Algorithm",
+    questionId: "80000000-0000-0000-0000-000000000003",
+    confidence: "high",
+    score: 1.0,
+    isCorrect: true,
+    isBlindSpot: false,
+    answeredAt: "2026-11-16T10:30:00.000Z",
+  },
+];
+
+const PLACEHOLDER_CITATION = {
+  chunkId: "unavailable",
+  documentId: "",
+  documentName: "Recorded assessment",
+  docType: "material" as const,
+  pageStart: 1,
+  pageEnd: 1,
+  sectionHeading: null,
+  quote: null,
+  isQuoteVerified: false,
+};
+
+const BASELINE_CALIBRATION = computeConfidenceMetrics(
+  CLIENT_DEMO_ANSWER_HISTORY.map(
+    (entry): EvaluatedAnswerInput => ({
+      topicId: entry.topicId,
+      topicTitle: entry.topicTitle,
+      questionId: entry.questionId,
+      questionText: "Recorded attempt",
+      studentResponse: "",
+      correctAnswer: "",
+      confidence: entry.confidence,
+      score: entry.score,
+      citation: PLACEHOLDER_CITATION,
+    })
+  )
+);
 
 export const CLIENT_DEMO_GAP_REPORT: GapReportData = {
   workspaceId: "10000000-0000-0000-0000-000000000001",
@@ -13,11 +78,11 @@ export const CLIENT_DEMO_GAP_REPORT: GapReportData = {
   examDate: "2026-12-02",
   daysRemaining: 14,
   readiness: {
-    readinessScore: 54,
-    assessedTopicsCount: 3,
+    readinessScore: 62.7,
+    assessedTopicsCount: 6,
     totalTopicsCount: 6,
-    coveragePercentage: 50.0,
-    averageMastery: 55.0,
+    coveragePercentage: 100.0,
+    averageMastery: 62.7,
     isDataSufficient: true,
   },
   blindSpots: {
@@ -79,7 +144,9 @@ export const CLIENT_DEMO_GAP_REPORT: GapReportData = {
         remedyAction: "Clarify the distinction between DRAM latency (TLB miss) and secondary storage disk I/O (page fault).",
       },
     ],
+    calibration: BASELINE_CALIBRATION,
   },
+  answerHistory: CLIENT_DEMO_ANSWER_HISTORY,
   topics: [
     {
       topicId: "40000000-0000-0000-0000-000000000005",
