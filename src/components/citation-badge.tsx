@@ -1,13 +1,12 @@
 "use client";
 
 // ==============================================================================
-// GapLens AI — Verified Citation Badge & Source Quote Card
-// Pins transparent source document metadata directly to questions and evaluations
-// Redesigned: Editorial light styling with warm borders and slate-blue accent
+// GapLens AI — Verified Citation Badge & Source Excerpt Disclosure
+// Signature element: 2px slate-blue left margin rule and tabular folio numbering.
 // ==============================================================================
 
 import React, { useState } from "react";
-import { BookOpen, ShieldCheck, ChevronDown, ChevronUp, FileText } from "lucide-react";
+import { BookOpen, ChevronDown, ChevronUp, ShieldCheck } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 interface CitationBadgeProps {
@@ -22,7 +21,7 @@ interface CitationBadgeProps {
 }
 
 export function CitationBadge({
-  documentName = "Silberschatz OS Concepts Core Notes",
+  documentName = "Course notes",
   pageStart = 1,
   pageEnd,
   sectionHeading,
@@ -33,57 +32,72 @@ export function CitationBadge({
 }: CitationBadgeProps) {
   const [expanded, setExpanded] = useState(defaultExpanded);
 
-  const pageLabel = pageEnd && pageEnd !== pageStart ? `pp. ${pageStart}–${pageEnd}` : `p. ${pageStart}`;
+  const pageLabel =
+    pageEnd && pageStart && pageEnd !== pageStart
+      ? `pp. ${pageStart}–${pageEnd}`
+      : `p. ${pageStart ?? 1}`;
+
+  const cleanDocName = (documentName || "Course material").replace(/_/g, " ");
 
   return (
     <div
       className={cn(
-        "rounded-control border border-brandBorder bg-surface p-3 text-xs transition-colors shadow-xs",
+        "rounded-control border border-brandBorder bg-surface p-3 text-xs",
         className
       )}
     >
       <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-brandText-primary font-medium truncate">
-          <BookOpen className="h-3.5 w-3.5 text-accent shrink-0" />
-          <span className="truncate">{documentName || "Course Material"}</span>
-          <span className="rounded-full bg-surface-subtle text-brandText-secondary px-2 py-0.5 text-[10px] font-mono border border-brandBorder">
+        <div className="flex items-center gap-2 min-w-0 flex-1">
+          <BookOpen className="h-3.5 w-3.5 text-accent shrink-0" strokeWidth={1.6} />
+          <span
+            className="font-medium text-brandText-primary truncate"
+            title={documentName || "Course material"}
+          >
+            {cleanDocName}
+          </span>
+          <span className="font-mono text-[11px] text-brandText-secondary bg-surface-subtle border border-brandBorder px-1.5 py-0.5 rounded shrink-0 tabular-nums">
             {pageLabel}
           </span>
-          {sectionHeading && (
-            <span className="text-brandText-muted text-[11px] hidden sm:inline truncate max-w-[200px]">
-              • {sectionHeading}
-            </span>
-          )}
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
           {isQuoteVerified && (
-            <span className="inline-flex items-center gap-1 rounded-full bg-accent-soft text-accent px-2 py-0.5 text-[10px] font-mono font-medium border border-[#C8D6DE]">
-              <ShieldCheck className="h-3 w-3" />
-              Verified source
+            <span className="inline-flex items-center gap-1 text-[11px] text-status-success font-medium">
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0" strokeWidth={1.6} />
+              <span className="hidden sm:inline">Verified</span>
             </span>
           )}
 
           {quote && (
             <button
               type="button"
-              onClick={() => setExpanded(!expanded)}
-              className="text-brandText-muted hover:text-brandText-primary transition p-0.5"
-              title={expanded ? "Hide excerpt" : "Show excerpt"}
-              aria-label={expanded ? "Hide excerpt" : "Show excerpt"}
+              onClick={() => setExpanded((prev) => !prev)}
+              aria-expanded={expanded}
+              aria-label={expanded ? "Hide source excerpt" : "Show source excerpt"}
+              className="h-7 px-2 inline-flex items-center gap-1 rounded-control text-brandText-secondary hover:text-brandText-primary hover:bg-surface-subtle transition-colors"
             >
-              {expanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+              <span className="text-[11px]">{expanded ? "Hide" : "Excerpt"}</span>
+              {expanded ? (
+                <ChevronUp className="h-3.5 w-3.5" strokeWidth={1.6} />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5" strokeWidth={1.6} />
+              )}
             </button>
           )}
         </div>
       </div>
 
       {quote && expanded && (
-        <div className="mt-2.5 pt-2.5 border-t border-brandBorder text-brandText-secondary font-serif italic text-xs leading-relaxed bg-[#FAF8F3] p-3 rounded-control border-l-2 border-l-accent">
-          <div className="flex items-start gap-2">
-            <FileText className="h-3.5 w-3.5 text-accent shrink-0 mt-0.5 not-italic" />
-            <p>&ldquo;{quote}&rdquo;</p>
-          </div>
+        <div className="mt-2.5 pt-2.5 border-t border-brandBorder space-y-1.5">
+          {sectionHeading && (
+            <p className="text-xs text-brandText-muted">
+              <span className="font-medium text-brandText-secondary">Source:</span>{" "}
+              {documentName || "Course material"} · {sectionHeading}
+            </p>
+          )}
+          <blockquote className="font-serif text-[13px] leading-relaxed text-brandText-primary bg-surface-subtle/60 px-3.5 py-2.5 rounded-r-control paper-rule-left">
+            &ldquo;{quote}&rdquo;
+          </blockquote>
         </div>
       )}
     </div>

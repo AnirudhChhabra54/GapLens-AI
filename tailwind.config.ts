@@ -57,6 +57,7 @@ const config: Config = {
       },
       fontFamily: {
         sans: [
+          "var(--font-sans)",
           "-apple-system",
           "BlinkMacSystemFont",
           '"Segoe UI"',
@@ -66,7 +67,7 @@ const config: Config = {
           "sans-serif",
         ],
         serif: [
-          '"Newsreader"',
+          "var(--font-serif)",
           '"New York"',
           "Georgia",
           "Cambria",
@@ -74,6 +75,7 @@ const config: Config = {
           "serif",
         ],
         mono: [
+          "var(--font-mono)",
           '"SF Mono"',
           "Menlo",
           "Monaco",
