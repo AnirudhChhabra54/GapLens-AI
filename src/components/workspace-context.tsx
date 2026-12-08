@@ -24,7 +24,7 @@ import type {
   MasteryClassification,
   EvidenceStrength,
 } from "@/types/database";
-import type { AssessmentTopicResult, GapReportData } from "@/types/assessment";
+import type { AssessmentTopicResult, GapReportData, RecordedAnswerEntry } from "@/types/assessment";
 export type { AssessmentTopicResult } from "@/types/assessment";
 import { CLIENT_DEMO_GAP_REPORT } from "@/lib/demo/client-gap-report";
 import type { RevisionPlanOverview, TopicPriorityFactors } from "@/types/planner";
@@ -32,17 +32,11 @@ import { rankTopicsByPriority } from "@/lib/algorithms/priority";
 import { generateRevisionPlan, updatePlanAfterRetest } from "@/lib/algorithms/scheduler";
 import { mergeAssessmentIntoGapReport } from "@/lib/algorithms/gap-report-update";
 import { supabase } from "@/lib/supabase/client";
+import { readJsonResponse } from "@/lib/http";
 
-async function parseJsonResponse(res: Response): Promise<any> {
-  const text = await res.text();
-  if (!text) return {};
-  try {
-    return JSON.parse(text);
-  } catch {
-    return {
-      error: `Unexpected server response (${res.status}). Please try again.`,
-    };
-  }
+export interface CopilotTopicContext {
+  id?: string;
+  title?: string;
 }
 
 interface WorkspaceContextType {
@@ -61,6 +55,11 @@ interface WorkspaceContextType {
   completedTaskIds: string[];
   retestedTopicScores: Record<string, number>;
   storedAssessmentResults: AssessmentTopicResult[];
+  storedAnswerHistory: RecordedAnswerEntry[];
+  copilotOpen: boolean;
+  copilotTopic: CopilotTopicContext | null;
+  openCopilot: (topic?: CopilotTopicContext) => void;
+  closeCopilot: () => void;
   loginAsDemo: () => void;
   loginCustom: (email: string, name?: string) => Promise<void>;
   logout: () => void;
@@ -70,7 +69,7 @@ interface WorkspaceContextType {
   setDailyMinutes: (mins: number) => void;
   toggleTaskCompletion: (taskId: string) => void;
   triggerRetestTopic: (topicId: string, simulatedScore: number) => void;
-  applyAssessmentResults: (results: AssessmentTopicResult[]) => void;
+  applyAssessmentResults: (results: AssessmentTopicResult[], newAnswers?: RecordedAnswerEntry[]) => void;
   regenerateSchedule: (minutes: number) => RevisionPlanOverview;
   setRevisionSchedule: React.Dispatch<React.SetStateAction<RevisionPlanOverview>>;
   updateWorkspaceSettings: (settings: { title?: string; examDate?: string | null; dailyStudyMinutes?: number }) => Promise<void>;
@@ -92,12 +91,22 @@ export function reconstructStateFromResults(params: {
   completedTaskIds: string[];
   dailyMinutes?: number;
   prerequisites?: TopicPrerequisiteRow[];
+  answerHistory?: RecordedAnswerEntry[];
 }): {
   nextTopics: TopicRow[];
   nextGapReport: GapReportData;
   nextSchedule: RevisionPlanOverview;
 } {
-  const { baseTopics, baseGapReport, baseSchedule, results, completedTaskIds, dailyMinutes, prerequisites } = params;
+  const {
+    baseTopics,
+    baseGapReport,
+    baseSchedule,
+    results,
+    completedTaskIds,
+    dailyMinutes,
+    prerequisites,
+    answerHistory,
+  } = params;
   if (!results || results.length === 0) {
     return { nextTopics: baseTopics, nextGapReport: baseGapReport, nextSchedule: baseSchedule };
   }
@@ -120,7 +129,7 @@ export function reconstructStateFromResults(params: {
     };
   });
 
-  const nextGapReport = mergeAssessmentIntoGapReport(baseGapReport, results);
+  const nextGapReport = mergeAssessmentIntoGapReport(baseGapReport, results, answerHistory);
 
   const activePrereqs = prerequisites || DEMO_PREREQUISITES;
   const dependentCounts = new Map<string, number>();
@@ -219,35 +228,206 @@ function createEmptySchedule(workspace: WorkspaceRow): RevisionPlanOverview {
   };
 }
 
+function clearClientWorkspaceStorage() {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.removeItem("gaplens_auth_state");
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key && key.startsWith("gaplens_ws_")) {
+        keysToRemove.push(key);
+      }
+    }
+    for (const key of keysToRemove) {
+      localStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 const WorkspaceContext = createContext<WorkspaceContextType | undefined>(undefined);
 
 export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const [profile, setProfile] = useState<ProfileRow>(DEMO_PROFILE);
   const [workspace, setWorkspace] = useState<WorkspaceRow>(DEMO_WORKSPACE);
   const [workspaces, setWorkspaces] = useState<WorkspaceRow[]>([DEMO_WORKSPACE]);
-  const [isLoggedIn, setIsLoggedIn] = useState<boolean>(true);
-  const [isDemo, setIsDemo] = useState<boolean>(true);
+  const [isLoggedIn, setIsLoggedIn] = useState<boolean>(false);
+  const [isDemo, setIsDemo] = useState<boolean>(false);
   const [isHydrating, setIsHydrating] = useState<boolean>(true);
+  const [copilotOpen, setCopilotOpen] = useState<boolean>(false);
+  const [copilotTopic, setCopilotTopic] = useState<CopilotTopicContext | null>(null);
   const [dailyMinutes, setDailyMinutesState] = useState<number>(60);
   const [completedTaskIds, setCompletedTaskIds] = useState<string[]>([]);
   const [retestedTopicScores, setRetestedTopicScores] = useState<Record<string, number>>({});
   const [storedAssessmentResults, setStoredAssessmentResults] = useState<AssessmentTopicResult[]>([]);
+  const [storedAnswerHistory, setStoredAnswerHistory] = useState<RecordedAnswerEntry[]>([]);
   const [documents, setDocuments] = useState<DocumentRow[]>(DEMO_DOCUMENTS);
   const [topics, setTopics] = useState<TopicRow[]>(DEMO_TOPICS);
   const [prerequisites, setPrerequisites] = useState<TopicPrerequisiteRow[]>(DEMO_PREREQUISITES);
   const [gapReport, setGapReport] = useState<GapReportData>(CLIENT_DEMO_GAP_REPORT);
   const [revisionSchedule, setRevisionSchedule] = useState<RevisionPlanOverview>(DEMO_REVISION_SCHEDULE);
 
-  // Restore state from localStorage if available
+  const openCopilot = (topic?: CopilotTopicContext) => {
+    setCopilotTopic(topic ?? null);
+    setCopilotOpen(true);
+  };
+
+  const closeCopilot = () => {
+    setCopilotOpen(false);
+  };
+
+  const hydrateWorkspaceFromSupabase = (workspaceId: string) => {
+    fetch(`/api/gap-report?workspaceId=${encodeURIComponent(workspaceId)}`)
+      .then((r) => readJsonResponse(r))
+      .then((d) => {
+        if (d && !d.error && Array.isArray(d.topics)) {
+          setGapReport(d as GapReportData);
+        }
+      })
+      .catch(() => undefined);
+
+    supabase
+      .from("documents")
+      .select("*")
+      .eq("workspace_id", workspaceId)
+      .then(({ data, error }) => {
+        if (!error && Array.isArray(data)) setDocuments(data as DocumentRow[]);
+      });
+
+    supabase
+      .from("topics")
+      .select("*")
+      .eq("workspace_id", workspaceId)
+      .order("order_index", { ascending: true })
+      .then(({ data, error }) => {
+        if (!error && Array.isArray(data)) setTopics(data as TopicRow[]);
+      });
+
+    supabase
+      .from("topic_prerequisites")
+      .select("*")
+      .eq("workspace_id", workspaceId)
+      .then(({ data, error }) => {
+        if (!error && Array.isArray(data)) setPrerequisites(data as TopicPrerequisiteRow[]);
+      });
+
+    supabase
+      .from("revision_plans")
+      .select("*")
+      .eq("workspace_id", workspaceId)
+      .eq("is_active", true)
+      .order("updated_at", { ascending: false })
+      .limit(1)
+      .maybeSingle()
+      .then(({ data: rawPlanRow, error: planErr }) => {
+        const planRow = rawPlanRow as any;
+        if (planErr || !planRow) return;
+        supabase
+          .from("revision_tasks")
+          .select("*")
+          .eq("plan_id", planRow.id)
+          .order("day_number", { ascending: true })
+          .order("task_order", { ascending: true })
+          .then(({ data: rawTaskRows, error: taskErr }) => {
+            const taskRows = rawTaskRows as any[] | null;
+            if (taskErr || !taskRows) return;
+            const dayMap = new Map<number, any[]>();
+            const completedIds: string[] = [];
+            let completedMinutes = 0;
+
+            for (const t of taskRows) {
+              if (t.status === "completed") {
+                completedIds.push(t.id);
+                completedMinutes += t.allocated_minutes || 0;
+              }
+              const list = dayMap.get(t.day_number) || [];
+              list.push({
+                id: t.id,
+                planId: t.plan_id,
+                topicId: t.topic_id,
+                topicTitle: (t.title || "").includes(": ")
+                  ? (t.title || "").slice((t.title || "").indexOf(": ") + 2).trim()
+                  : t.title,
+                dayNumber: t.day_number,
+                taskOrder: t.task_order,
+                taskType: t.task_type,
+                title: t.title,
+                description: t.description || "",
+                allocatedMinutes: t.allocated_minutes,
+                priorityScore: t.priority_score,
+                status: t.status,
+                sourceChunkId: t.source_chunk_id,
+                citationReference: t.citation_reference,
+                completedAt: t.completed_at,
+              });
+              dayMap.set(t.day_number, list);
+            }
+
+            const days = Array.from(dayMap.entries())
+              .sort((a, b) => a[0] - b[0])
+              .map(([dayNumber, dayTasks]) => ({
+                dayNumber,
+                date: "",
+                availableMinutes: planRow.daily_minutes,
+                allocatedMinutes: dayTasks.reduce((s, dt) => s + (dt.allocatedMinutes || 0), 0),
+                tasks: dayTasks,
+              }));
+
+            if (days.length > 0) {
+              setRevisionSchedule({
+                id: planRow.id,
+                workspaceId: planRow.workspace_id,
+                version: planRow.version,
+                examDate: planRow.exam_date,
+                dailyMinutes: planRow.daily_minutes,
+                totalDays: planRow.total_days,
+                totalAllocatedMinutes: planRow.total_allocated_minutes,
+                totalAvailableMinutes: planRow.total_days * planRow.daily_minutes,
+                completedMinutes,
+                isActive: planRow.is_active,
+                days,
+                deferredTasksCount: 0,
+              });
+              setDailyMinutesState(planRow.daily_minutes);
+              if (completedIds.length > 0) setCompletedTaskIds(completedIds);
+            }
+          });
+      });
+  };
+
+  // Restore state from localStorage, Supabase session, or explicit demo cookie
   useEffect(() => {
-    if (typeof window !== "undefined") {
+    let cancelled = false;
+
+    const hydrate = async () => {
+      if (typeof window === "undefined") {
+        if (!cancelled) setIsHydrating(false);
+        return;
+      }
+
       try {
+        const hasDemoCookie = document.cookie
+          .split(";")
+          .some((c) => c.trim() === "gaplens_demo_session=true");
         const storedAuth = localStorage.getItem("gaplens_auth_state");
+
         if (storedAuth) {
           const parsed = JSON.parse(storedAuth);
-          const restoredIsDemo = parsed.isDemo ?? true;
-          const restoredWorkspace = parsed.workspace || DEMO_WORKSPACE;
-          setIsLoggedIn(parsed.isLoggedIn ?? true);
+          const restoredLoggedIn = Boolean(parsed.isLoggedIn);
+          const restoredIsDemo = Boolean(parsed.isDemo);
+          const restoredWorkspace: WorkspaceRow = parsed.workspace || DEMO_WORKSPACE;
+
+          if (!restoredLoggedIn) {
+            if (!cancelled) {
+              setIsLoggedIn(false);
+              setIsDemo(false);
+            }
+            return;
+          }
+
+          setIsLoggedIn(true);
           setIsDemo(restoredIsDemo);
           if (parsed.profile) setProfile(parsed.profile);
           setWorkspace(restoredWorkspace);
@@ -258,14 +438,68 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
           }
 
           if (!restoredIsDemo) {
+            if (process.env.NEXT_PUBLIC_SUPABASE_URL) {
+              try {
+                const { data: userData } = await supabase.auth.getUser();
+                const liveUser = userData?.user ?? null;
+                if (!liveUser || (parsed.profile?.id && liveUser.id !== parsed.profile.id)) {
+                  clearClientWorkspaceStorage();
+                  if (!cancelled) {
+                    setIsLoggedIn(false);
+                    setIsDemo(false);
+                    setDocuments([]);
+                    setTopics([]);
+                    setPrerequisites([]);
+                    setWorkspaces([]);
+                    setCompletedTaskIds([]);
+                    setRetestedTopicScores({});
+                    setStoredAssessmentResults([]);
+                    setStoredAnswerHistory([]);
+                  }
+                  if (liveUser && !cancelled) {
+                    const res = await fetch("/api/auth/provision", {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify({
+                        fullName: liveUser.user_metadata?.full_name || liveUser.email?.split("@")[0],
+                      }),
+                    });
+                    const provisionData = await readJsonResponse(res);
+                    if (res.ok && provisionData.success && provisionData.workspace) {
+                      const ws: WorkspaceRow = provisionData.workspace;
+                      const allWs: WorkspaceRow[] =
+                        Array.isArray(provisionData.workspaces) && provisionData.workspaces.length > 0
+                          ? provisionData.workspaces
+                          : [ws];
+                      setProfile(provisionData.profile);
+                      setWorkspace(ws);
+                      setWorkspaces(allWs);
+                      setDocuments(provisionData.documents || []);
+                      setTopics(provisionData.topics || []);
+                      setPrerequisites(provisionData.prerequisites || []);
+                      setGapReport(createEmptyGapReport(ws));
+                      setRevisionSchedule(createEmptySchedule(ws));
+                      setIsLoggedIn(true);
+                      setIsDemo(false);
+                      hydrateWorkspaceFromSupabase(ws.id);
+                    }
+                  }
+                  return;
+                }
+              } catch {
+                // Network error checking session; fall back to local view cautiously
+              }
+            }
+
             fetch("/api/workspaces")
-              .then((r) => r.json())
+              .then((r) => readJsonResponse(r))
               .then((d) => {
                 if (d?.success && Array.isArray(d.workspaces) && d.workspaces.length > 0) {
                   setWorkspaces(d.workspaces);
                 }
               })
               .catch(() => undefined);
+
             const restoredDocs: DocumentRow[] = Array.isArray(parsed.documents) ? parsed.documents : [];
             const restoredTopics: TopicRow[] = Array.isArray(parsed.topics) ? parsed.topics : [];
             const restoredPrereqs: TopicPrerequisiteRow[] = Array.isArray(parsed.prerequisites) ? parsed.prerequisites : [];
@@ -279,126 +513,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
             if (parsed.revisionSchedule) setRevisionSchedule(parsed.revisionSchedule);
             else setRevisionSchedule(createEmptySchedule(restoredWorkspace));
 
-            // Hydrate gap report from server only if it contains non-empty topics
-            // (prevents unmigrated/empty server responses from overwriting local progress)
-            fetch(`/api/gap-report?workspaceId=${restoredWorkspace.id}`)
-              .then((r) => r.json())
-              .then((d) => {
-                if (d && !d.error && Array.isArray(d.topics) && d.topics.length > 0) {
-                  setGapReport(d);
-                }
-              })
-              .catch(() => undefined);
-
-            // Hydrate from live Supabase if credentials and session exist
-            supabase
-              .from("documents")
-              .select("*")
-              .eq("workspace_id", restoredWorkspace.id)
-              .then(({ data, error }) => {
-                if (!error && data && data.length > 0) setDocuments(data as DocumentRow[]);
-              });
-
-            supabase
-              .from("topics")
-              .select("*")
-              .eq("workspace_id", restoredWorkspace.id)
-              .order("order_index", { ascending: true })
-              .then(({ data, error }) => {
-                if (!error && data && data.length > 0) setTopics(data as TopicRow[]);
-              });
-
-            supabase
-              .from("topic_prerequisites")
-              .select("*")
-              .eq("workspace_id", restoredWorkspace.id)
-              .then(({ data, error }) => {
-                if (!error && data && data.length > 0) setPrerequisites(data as TopicPrerequisiteRow[]);
-              });
-
-            // Hydrate active revision plan & tasks from live Supabase
-            supabase
-              .from("revision_plans")
-              .select("*")
-              .eq("workspace_id", restoredWorkspace.id)
-              .eq("is_active", true)
-              .order("updated_at", { ascending: false })
-              .limit(1)
-              .maybeSingle()
-              .then(({ data: rawPlanRow, error: planErr }) => {
-                const planRow = rawPlanRow as any;
-                if (planErr || !planRow) return;
-                supabase
-                  .from("revision_tasks")
-                  .select("*")
-                  .eq("plan_id", planRow.id)
-                  .order("day_number", { ascending: true })
-                  .order("task_order", { ascending: true })
-                  .then(({ data: rawTaskRows, error: taskErr }) => {
-                    const taskRows = rawTaskRows as any[] | null;
-                    if (taskErr || !taskRows) return;
-                    const dayMap = new Map<number, any[]>();
-                    const completedIds: string[] = [];
-                    let completedMinutes = 0;
-
-                    for (const t of taskRows) {
-                      if (t.status === "completed") {
-                        completedIds.push(t.id);
-                        completedMinutes += t.allocated_minutes || 0;
-                      }
-                      const list = dayMap.get(t.day_number) || [];
-                      list.push({
-                        id: t.id,
-                        planId: t.plan_id,
-                        topicId: t.topic_id,
-                        topicTitle: (t.title || "").includes(": ")
-                          ? (t.title || "").slice((t.title || "").indexOf(": ") + 2).trim()
-                          : t.title,
-                        dayNumber: t.day_number,
-                        taskOrder: t.task_order,
-                        taskType: t.task_type,
-                        title: t.title,
-                        description: t.description || "",
-                        allocatedMinutes: t.allocated_minutes,
-                        priorityScore: t.priority_score,
-                        status: t.status,
-                        sourceChunkId: t.source_chunk_id,
-                        citationReference: t.citation_reference,
-                        completedAt: t.completed_at,
-                      });
-                      dayMap.set(t.day_number, list);
-                    }
-
-                    const days = Array.from(dayMap.entries())
-                      .sort((a, b) => a[0] - b[0])
-                      .map(([dayNumber, dayTasks]) => ({
-                        dayNumber,
-                        date: "",
-                        availableMinutes: planRow.daily_minutes,
-                        allocatedMinutes: dayTasks.reduce((s, dt) => s + (dt.allocatedMinutes || 0), 0),
-                        tasks: dayTasks,
-                      }));
-
-                    if (days.length > 0) {
-                      setRevisionSchedule({
-                        id: planRow.id,
-                        workspaceId: planRow.workspace_id,
-                        version: planRow.version,
-                        examDate: planRow.exam_date,
-                        dailyMinutes: planRow.daily_minutes,
-                        totalDays: planRow.total_days,
-                        totalAllocatedMinutes: planRow.total_allocated_minutes,
-                        totalAvailableMinutes: planRow.total_days * planRow.daily_minutes,
-                        completedMinutes,
-                        isActive: planRow.is_active,
-                        days,
-                        deferredTasksCount: 0,
-                      });
-                      setDailyMinutesState(planRow.daily_minutes);
-                      if (completedIds.length > 0) setCompletedTaskIds(completedIds);
-                    }
-                  });
-              });
+            hydrateWorkspaceFromSupabase(restoredWorkspace.id);
           }
 
           if (parsed.dailyMinutes) setDailyMinutesState(parsed.dailyMinutes);
@@ -424,33 +539,120 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
             });
           }
 
-          if (restoredIsDemo && resultsToApply.length > 0) {
-            const restored = reconstructStateFromResults({
-              baseTopics: DEMO_TOPICS,
-              baseGapReport: CLIENT_DEMO_GAP_REPORT,
-              baseSchedule: DEMO_REVISION_SCHEDULE,
-              results: resultsToApply,
-              completedTaskIds: restoredTasks,
-              dailyMinutes: parsed.dailyMinutes,
-              prerequisites: DEMO_PREREQUISITES,
-            });
-            setTopics(restored.nextTopics);
-            setGapReport(restored.nextGapReport);
-            setRevisionSchedule(restored.nextSchedule);
+          const restoredAnswerHistory: RecordedAnswerEntry[] = Array.isArray(parsed.storedAnswerHistory)
+            ? parsed.storedAnswerHistory
+            : [];
+
+          if (restoredIsDemo) {
+            if (Array.isArray(parsed.documents) && parsed.documents.length > 0) {
+              setDocuments(parsed.documents);
+            }
+            const demoPrereqs: TopicPrerequisiteRow[] =
+              Array.isArray(parsed.prerequisites) && parsed.prerequisites.length > 0
+                ? parsed.prerequisites
+                : DEMO_PREREQUISITES;
+            setPrerequisites(demoPrereqs);
+
+            if (resultsToApply.length > 0) {
+              const restored = reconstructStateFromResults({
+                baseTopics: DEMO_TOPICS,
+                baseGapReport: CLIENT_DEMO_GAP_REPORT,
+                baseSchedule: DEMO_REVISION_SCHEDULE,
+                results: resultsToApply,
+                completedTaskIds: restoredTasks,
+                dailyMinutes: parsed.dailyMinutes,
+                prerequisites: demoPrereqs,
+                answerHistory: restoredAnswerHistory,
+              });
+              setTopics(restored.nextTopics);
+              setGapReport(restored.nextGapReport);
+              setRevisionSchedule(
+                parsed.revisionSchedule && Array.isArray(parsed.revisionSchedule.days)
+                  ? parsed.revisionSchedule
+                  : restored.nextSchedule
+              );
+            } else if (parsed.revisionSchedule && Array.isArray(parsed.revisionSchedule.days)) {
+              setRevisionSchedule(parsed.revisionSchedule);
+            }
           }
 
           if (resultsToApply.length > 0) {
             setStoredAssessmentResults(resultsToApply);
           }
+          if (restoredAnswerHistory.length > 0) {
+            setStoredAnswerHistory(restoredAnswerHistory);
+          }
+          return;
+        }
+
+        // No localStorage record: check for live Supabase session first
+        if (process.env.NEXT_PUBLIC_SUPABASE_URL) {
+          try {
+            const { data } = await supabase.auth.getUser();
+            const user = data?.user;
+            if (user && !cancelled) {
+              const res = await fetch("/api/auth/provision", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  fullName: user.user_metadata?.full_name || user.email?.split("@")[0],
+                }),
+              });
+              const provisionData = await readJsonResponse(res);
+              if (res.ok && provisionData.success && provisionData.workspace) {
+                const ws: WorkspaceRow = provisionData.workspace;
+                const emptyReport = createEmptyGapReport(ws);
+                const emptySchedule = createEmptySchedule(ws);
+                setProfile(provisionData.profile);
+                setWorkspace(ws);
+                setWorkspaces(
+                  Array.isArray(provisionData.workspaces) && provisionData.workspaces.length > 0
+                    ? provisionData.workspaces
+                    : [ws]
+                );
+                setDocuments(provisionData.documents || []);
+                setTopics(provisionData.topics || []);
+                setPrerequisites(provisionData.prerequisites || []);
+                setGapReport(emptyReport);
+                setRevisionSchedule(emptySchedule);
+                setIsLoggedIn(true);
+                setIsDemo(false);
+                hydrateWorkspaceFromSupabase(ws.id);
+                return;
+              }
+            }
+          } catch {
+            // Fall through to cookie check
+          }
+        }
+
+        if (hasDemoCookie && !cancelled) {
+          setProfile(DEMO_PROFILE);
+          setWorkspace(DEMO_WORKSPACE);
+          setWorkspaces([DEMO_WORKSPACE]);
+          setDocuments(DEMO_DOCUMENTS);
+          setTopics(DEMO_TOPICS);
+          setPrerequisites(DEMO_PREREQUISITES);
+          setGapReport(CLIENT_DEMO_GAP_REPORT);
+          setRevisionSchedule(DEMO_REVISION_SCHEDULE);
+          setIsLoggedIn(true);
+          setIsDemo(true);
         }
       } catch {
-        // Fallback to default demo
+        if (!cancelled) {
+          setIsLoggedIn(false);
+          setIsDemo(false);
+        }
       } finally {
-        setIsHydrating(false);
+        if (!cancelled) setIsHydrating(false);
       }
-    } else {
-      setIsHydrating(false);
-    }
+    };
+
+    hydrate();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Save changes to localStorage
@@ -459,10 +661,12 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     isDemo: boolean;
     profile: ProfileRow;
     workspace: WorkspaceRow;
+    workspaces: WorkspaceRow[];
     dailyMinutes: number;
     completedTasks: string[];
     retestedTopicScores: Record<string, number>;
     storedAssessmentResults: AssessmentTopicResult[];
+    storedAnswerHistory: RecordedAnswerEntry[];
     documents: DocumentRow[];
     topics: TopicRow[];
     prerequisites: TopicPrerequisiteRow[];
@@ -471,20 +675,23 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   }>) => {
     if (typeof window !== "undefined") {
       try {
+        const nextIsDemo = updates.isDemo !== undefined ? updates.isDemo : isDemo;
         const current = {
           isLoggedIn,
           isDemo,
           profile,
           workspace,
+          workspaces,
           dailyMinutes,
           completedTasks: completedTaskIds,
           retestedTopicScores,
           storedAssessmentResults,
-          documents: isDemo ? [] : documents,
-          topics: isDemo ? [] : topics,
-          prerequisites: isDemo ? [] : prerequisites,
-          gapReport: isDemo ? undefined : gapReport,
-          revisionSchedule: isDemo ? undefined : revisionSchedule,
+          storedAnswerHistory,
+          documents,
+          topics: nextIsDemo ? [] : topics,
+          prerequisites,
+          gapReport: nextIsDemo ? undefined : gapReport,
+          revisionSchedule,
           ...updates,
         };
         try {
@@ -514,12 +721,14 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     }
     setProfile(DEMO_PROFILE);
     setWorkspace(DEMO_WORKSPACE);
+    setWorkspaces([DEMO_WORKSPACE]);
     setIsLoggedIn(true);
     setIsDemo(true);
     setDailyMinutesState(60);
     setCompletedTaskIds([]);
     setRetestedTopicScores({});
     setStoredAssessmentResults([]);
+    setStoredAnswerHistory([]);
     setDocuments(DEMO_DOCUMENTS);
     setTopics(DEMO_TOPICS);
     setPrerequisites(DEMO_PREREQUISITES);
@@ -530,13 +739,16 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       isDemo: true,
       profile: DEMO_PROFILE,
       workspace: DEMO_WORKSPACE,
+      workspaces: [DEMO_WORKSPACE],
       dailyMinutes: 60,
       completedTasks: [],
       retestedTopicScores: {},
       storedAssessmentResults: [],
-      documents: [],
+      storedAnswerHistory: [],
+      documents: DEMO_DOCUMENTS,
       topics: [],
-      prerequisites: [],
+      prerequisites: DEMO_PREREQUISITES,
+      revisionSchedule: DEMO_REVISION_SCHEDULE,
     });
   };
 
@@ -562,27 +774,38 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       body: JSON.stringify({ fullName: name || email.split("@")[0] }),
     });
 
-    const provisionData = await parseJsonResponse(res);
+    const provisionData = await readJsonResponse(res);
     if (!res.ok || !provisionData.success) {
       throw new Error(provisionData.error || "Failed to provision workspace");
     }
 
     const customProfile: ProfileRow = provisionData.profile;
     const customWorkspace: WorkspaceRow = provisionData.workspace;
+    const allWorkspaces: WorkspaceRow[] =
+      Array.isArray(provisionData.workspaces) && provisionData.workspaces.length > 0
+        ? provisionData.workspaces
+        : [customWorkspace];
     const initialDocs: DocumentRow[] = provisionData.documents || [];
     const initialTopics: TopicRow[] = provisionData.topics || [];
     const initialPrereqs: TopicPrerequisiteRow[] = provisionData.prerequisites || [];
+
+    // Clear stale per-workspace cache when switching authenticated accounts
+    if (profile?.id && profile.id !== customProfile.id) {
+      clearClientWorkspaceStorage();
+    }
 
     const emptyReport = createEmptyGapReport(customWorkspace);
     const emptySchedule = createEmptySchedule(customWorkspace);
 
     setProfile(customProfile);
     setWorkspace(customWorkspace);
+    setWorkspaces(allWorkspaces);
     setIsLoggedIn(true);
     setIsDemo(false);
     setCompletedTaskIds([]);
     setRetestedTopicScores({});
     setStoredAssessmentResults([]);
+    setStoredAnswerHistory([]);
     setDocuments(initialDocs);
     setTopics(initialTopics);
     setPrerequisites(initialPrereqs);
@@ -594,16 +817,20 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       isDemo: false,
       profile: customProfile,
       workspace: customWorkspace,
+      workspaces: allWorkspaces,
       dailyMinutes: customWorkspace.daily_study_minutes,
       completedTasks: [],
       retestedTopicScores: {},
       storedAssessmentResults: [],
+      storedAnswerHistory: [],
       documents: initialDocs,
       topics: initialTopics,
       prerequisites: initialPrereqs,
       gapReport: emptyReport,
       revisionSchedule: emptySchedule,
     });
+
+    hydrateWorkspaceFromSupabase(customWorkspace.id);
   };
 
   const logout = async () => {
@@ -615,8 +842,17 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     if (typeof document !== "undefined") {
       document.cookie = "gaplens_demo_session=; path=/; max-age=0; SameSite=Lax";
     }
+    clearClientWorkspaceStorage();
     setIsLoggedIn(false);
-    saveState({ isLoggedIn: false, isDemo: false });
+    setIsDemo(false);
+    setDocuments([]);
+    setTopics([]);
+    setPrerequisites([]);
+    setWorkspaces([]);
+    setCompletedTaskIds([]);
+    setRetestedTopicScores({});
+    setStoredAssessmentResults([]);
+    setStoredAnswerHistory([]);
   };
 
   const setDailyMinutes = (mins: number) => {
@@ -637,60 +873,99 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       daily_study_minutes: settings.dailyStudyMinutes ?? workspace.daily_study_minutes,
       updated_at: new Date().toISOString(),
     };
+    const previousWorkspace = workspace;
+    const previousWorkspaces = workspaces;
+    const previousMinutes = dailyMinutes;
+
+    const nextWorkspaces = workspaces.some((w) => w.id === updated.id)
+      ? workspaces.map((w) => (w.id === updated.id ? updated : w))
+      : [updated, ...workspaces];
+
     setWorkspace(updated);
-    setWorkspaces((prev) => {
-      const exists = prev.some((w) => w.id === updated.id);
-      return exists ? prev.map((w) => (w.id === updated.id ? updated : w)) : [updated, ...prev];
-    });
+    setWorkspaces(nextWorkspaces);
     if (settings.dailyStudyMinutes) {
       setDailyMinutesState(settings.dailyStudyMinutes);
     }
-    saveState({ workspace: updated, dailyMinutes: updated.daily_study_minutes });
 
     if (!isDemo && workspace?.id) {
-      try {
-        await fetch(`/api/workspaces/${workspace.id}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            title: settings.title,
-            examDate: settings.examDate,
-            dailyStudyMinutes: settings.dailyStudyMinutes,
-          }),
-        });
-      } catch (err) {
-        console.warn("[WorkspaceContext] Failed to persist workspace settings:", err);
+      const res = await fetch(`/api/workspaces/${workspace.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: settings.title,
+          examDate: settings.examDate,
+          dailyStudyMinutes: settings.dailyStudyMinutes,
+        }),
+      });
+      const data = await readJsonResponse(res);
+      if (!res.ok) {
+        setWorkspace(previousWorkspace);
+        setWorkspaces(previousWorkspaces);
+        setDailyMinutesState(previousMinutes);
+        throw new Error(data.error || "Failed to save workspace settings.");
       }
     }
+
+    saveState({
+      workspace: updated,
+      workspaces: nextWorkspaces,
+      dailyMinutes: updated.daily_study_minutes,
+    });
   };
 
   const toggleTaskCompletion = (taskId: string) => {
-    setCompletedTaskIds((prev) => {
-      const exists = prev.includes(taskId);
-      const nextStatus = exists ? "pending" : "completed";
-      const next = exists ? prev.filter((id) => id !== taskId) : [...prev, taskId];
-      saveState({ completedTasks: next });
+    const existingTask = revisionSchedule.days
+      .flatMap((d) => d.tasks)
+      .find((t) => t.id === taskId);
+    const currentlyCompleted =
+      existingTask?.status === "completed" || completedTaskIds.includes(taskId);
+    const nextStatus = currentlyCompleted ? "pending" : "completed";
+    const nextCompletedIds = currentlyCompleted
+      ? completedTaskIds.filter((id) => id !== taskId)
+      : completedTaskIds.includes(taskId)
+      ? completedTaskIds
+      : [...completedTaskIds, taskId];
 
-      if (!isDemo && workspace?.id) {
-        fetch("/api/planner/tasks", {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            workspaceId: workspace.id,
-            taskId,
-            status: nextStatus,
-            completedAt: nextStatus === "completed" ? new Date().toISOString() : null,
-          }),
-        }).catch(() => undefined);
-      }
-      return next;
+    const nextSchedule: RevisionPlanOverview = {
+      ...revisionSchedule,
+      days: revisionSchedule.days.map((day) => ({
+        ...day,
+        tasks: day.tasks.map((task) =>
+          task.id === taskId
+            ? {
+                ...task,
+                status: nextStatus,
+                completedAt: nextStatus === "completed" ? new Date().toISOString() : null,
+              }
+            : task
+        ),
+      })),
+    };
+
+    setCompletedTaskIds(nextCompletedIds);
+    setRevisionSchedule(nextSchedule);
+    saveState({
+      completedTasks: nextCompletedIds,
+      revisionSchedule: nextSchedule,
     });
+
+    if (!isDemo && workspace?.id) {
+      fetch("/api/planner/tasks", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          workspaceId: workspace.id,
+          taskId,
+          status: nextStatus,
+          completedAt: nextStatus === "completed" ? new Date().toISOString() : null,
+        }),
+      }).catch(() => undefined);
+    }
   };
 
   const buildPriorities = (nextTopics: TopicRow[]): TopicPriorityFactors[] => {
     const dependentCounts = new Map<string, number>();
-    const activePrereqs = isDemo ? DEMO_PREREQUISITES : prerequisites;
-    for (const p of activePrereqs) {
+    for (const p of prerequisites) {
       dependentCounts.set(
         p.prerequisite_topic_id,
         (dependentCounts.get(p.prerequisite_topic_id) || 0) + 1
@@ -785,14 +1060,23 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     saveState({ prerequisites: newPrereqs });
   };
 
-  const applyAssessmentResults = (results: AssessmentTopicResult[]) => {
-    if (results.length === 0) return;
+  const applyAssessmentResults = (
+    results: AssessmentTopicResult[],
+    newAnswers: RecordedAnswerEntry[] = []
+  ) => {
+    if (results.length === 0 && newAnswers.length === 0) return;
 
-    // Merge incoming results with previously recorded results
+    // Merge incoming results with previously recorded results (latest per topic)
     const combinedResultsMap = new Map<string, AssessmentTopicResult>();
     for (const r of storedAssessmentResults) combinedResultsMap.set(r.topicId, r);
     for (const r of results) combinedResultsMap.set(r.topicId, r);
     const combinedResults = Array.from(combinedResultsMap.values());
+
+    // Append new answers into the canonical deduplicated answer history ledger
+    const historyMap = new Map<string, RecordedAnswerEntry>();
+    for (const entry of storedAnswerHistory) historyMap.set(entry.id, entry);
+    for (const entry of newAnswers) historyMap.set(entry.id, entry);
+    const combinedHistory = Array.from(historyMap.values());
 
     const updated = reconstructStateFromResults({
       baseTopics: isDemo ? DEMO_TOPICS : topics,
@@ -801,13 +1085,15 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       results: combinedResults,
       completedTaskIds,
       dailyMinutes,
-      prerequisites: isDemo ? DEMO_PREREQUISITES : prerequisites,
+      prerequisites,
+      answerHistory: combinedHistory,
     });
 
     setTopics(updated.nextTopics);
     setGapReport(updated.nextGapReport);
     setRevisionSchedule(updated.nextSchedule);
     setStoredAssessmentResults(combinedResults);
+    setStoredAnswerHistory(combinedHistory);
 
     const nextScores = { ...retestedTopicScores };
     for (const r of results) nextScores[r.topicId] = r.masteryScore;
@@ -816,6 +1102,8 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     saveState({
       retestedTopicScores: nextScores,
       storedAssessmentResults: combinedResults,
+      storedAnswerHistory: combinedHistory,
+      revisionSchedule: updated.nextSchedule,
     });
   };
 
@@ -834,84 +1122,74 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     examDate?: string | null;
     dailyStudyMinutes?: number;
   }): Promise<WorkspaceRow | null> => {
-    try {
-      const res = await fetch("/api/workspaces", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          title: params.title,
-          examDate: params.examDate ?? null,
-          dailyStudyMinutes: params.dailyStudyMinutes ?? 60,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok || !data.workspace) return null;
-
-      const created: WorkspaceRow = data.workspace;
-      if (typeof window !== "undefined") {
-        // Snapshot current workspace before switching
-        try {
-          localStorage.setItem(
-            `gaplens_ws_${workspace.id}`,
-            JSON.stringify({
-              documents: isDemo ? [] : documents,
-              topics: isDemo ? [] : topics,
-              prerequisites: isDemo ? [] : prerequisites,
-              gapReport: isDemo ? undefined : gapReport,
-              revisionSchedule: isDemo ? undefined : revisionSchedule,
-              dailyMinutes,
-              completedTasks: completedTaskIds,
-            })
-          );
-        } catch {
-          // Ignore storage quota errors
-        }
-      }
-
-      const nextList = [created, ...workspaces.filter((w) => w.id !== created.id && w.id !== DEMO_WORKSPACE.id)];
-      const emptyReport = createEmptyGapReport(created);
-      const emptySchedule = createEmptySchedule(created);
-
-      setIsDemo(false);
-      setIsLoggedIn(true);
-      setWorkspace(created);
-      setWorkspaces(nextList);
-      setDocuments([]);
-      setTopics([]);
-      setPrerequisites([]);
-      setGapReport(emptyReport);
-      setRevisionSchedule(emptySchedule);
-      setDailyMinutesState(created.daily_study_minutes);
-      setCompletedTaskIds([]);
-      setRetestedTopicScores({});
-      setStoredAssessmentResults([]);
-
-      saveState({
-        isLoggedIn: true,
-        isDemo: false,
-        workspace: created,
-        documents: [],
-        topics: [],
-        prerequisites: [],
-        gapReport: emptyReport,
-        revisionSchedule: emptySchedule,
-        dailyMinutes: created.daily_study_minutes,
-        completedTasks: [],
-        retestedTopicScores: {},
-        storedAssessmentResults: [],
-      });
-      if (typeof window !== "undefined") {
-        try {
-          const raw = JSON.parse(localStorage.getItem("gaplens_auth_state") || "{}");
-          localStorage.setItem("gaplens_auth_state", JSON.stringify({ ...raw, workspaces: nextList }));
-        } catch {
-          // Ignore
-        }
-      }
-      return created;
-    } catch {
-      return null;
+    const res = await fetch("/api/workspaces", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        title: params.title,
+        examDate: params.examDate ?? null,
+        dailyStudyMinutes: params.dailyStudyMinutes ?? 60,
+      }),
+    });
+    const data = await readJsonResponse(res);
+    if (!res.ok || !data.workspace) {
+      throw new Error(data.error || "Could not create course workspace.");
     }
+
+    const created: WorkspaceRow = data.workspace;
+    if (typeof window !== "undefined") {
+      try {
+        localStorage.setItem(
+          `gaplens_ws_${workspace.id}`,
+          JSON.stringify({
+            documents: isDemo ? [] : documents,
+            topics: isDemo ? [] : topics,
+            prerequisites,
+            gapReport: isDemo ? undefined : gapReport,
+            revisionSchedule: isDemo ? undefined : revisionSchedule,
+            dailyMinutes,
+            completedTasks: completedTaskIds,
+          })
+        );
+      } catch {
+        // Ignore storage quota errors
+      }
+    }
+
+    const nextList = [created, ...workspaces.filter((w) => w.id !== created.id && w.id !== DEMO_WORKSPACE.id)];
+    const emptyReport = createEmptyGapReport(created);
+    const emptySchedule = createEmptySchedule(created);
+
+    setIsDemo(false);
+    setIsLoggedIn(true);
+    setWorkspace(created);
+    setWorkspaces(nextList);
+    setDocuments([]);
+    setTopics([]);
+    setPrerequisites([]);
+    setGapReport(emptyReport);
+    setRevisionSchedule(emptySchedule);
+    setDailyMinutesState(created.daily_study_minutes);
+    setCompletedTaskIds([]);
+    setRetestedTopicScores({});
+    setStoredAssessmentResults([]);
+
+    saveState({
+      isLoggedIn: true,
+      isDemo: false,
+      workspace: created,
+      workspaces: nextList,
+      documents: [],
+      topics: [],
+      prerequisites: [],
+      gapReport: emptyReport,
+      revisionSchedule: emptySchedule,
+      dailyMinutes: created.daily_study_minutes,
+      completedTasks: [],
+      retestedTopicScores: {},
+      storedAssessmentResults: [],
+    });
+    return created;
   };
 
   const switchWorkspace = async (workspaceId: string) => {
@@ -994,15 +1272,8 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       completedTasks: nextCompleted,
     });
 
-    // Hydrate from server if live Supabase has data for target workspace
-    fetch(`/api/gap-report?workspaceId=${target.id}`)
-      .then((r) => r.json())
-      .then((d) => {
-        if (d && !d.error && Array.isArray(d.topics) && d.topics.length > 0) {
-          setGapReport(d);
-        }
-      })
-      .catch(() => undefined);
+    // Hydrate full workspace data from live Supabase
+    hydrateWorkspaceFromSupabase(target.id);
   };
 
   const resetToDemo = () => {
@@ -1027,6 +1298,11 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         completedTaskIds,
         retestedTopicScores,
         storedAssessmentResults,
+        storedAnswerHistory,
+        copilotOpen,
+        copilotTopic,
+        openCopilot,
+        closeCopilot,
         loginAsDemo,
         loginCustom,
         logout,

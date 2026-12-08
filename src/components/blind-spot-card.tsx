@@ -1,17 +1,17 @@
 "use client";
 
 // ==============================================================================
-// GapLens AI — High-Confidence Blind Spot Warning Card
-// Highlights critical knowledge disconnects where student was confident but wrong
-// Redesigned: Restrained editorial styling with warm-neutral borders and terracotta badge
+// GapLens AI — High-Confidence Mistake Card
+// Calm, restrained diagnostic card showing what was answered vs. verified source.
 // ==============================================================================
 
 import React from "react";
 import Link from "next/link";
-import { AlertTriangle, ArrowRight, ShieldAlert, Sparkles } from "lucide-react";
+import { AlertTriangle, ArrowRight, MessageSquare } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { CitationBadge } from "@/components/citation-badge";
-import { Button } from "@/components/ui/design-system";
+import { Button, StatusBadge } from "@/components/ui/design-system";
+import { useWorkspace } from "@/components/workspace-context";
 
 interface BlindSpotCardProps {
   topicTitle: string;
@@ -39,96 +39,101 @@ export function BlindSpotCard({
   studentResponse,
   correctAnswer,
   misconceptionRationale,
-  remedyAction = "Review textbook citations and complete targeted practice drill.",
+  remedyAction = "Review the cited source section and take a targeted retest.",
   citation,
   className,
 }: BlindSpotCardProps) {
+  const { openCopilot } = useWorkspace();
+  const retestHref = topicId
+    ? `/diagnostic?mode=retest&topicId=${encodeURIComponent(topicId)}`
+    : "/diagnostic?mode=retest";
+
+  const confidenceLabel =
+    confidence === "high"
+      ? "High confidence"
+      : confidence === "medium"
+      ? "Medium confidence"
+      : "Low confidence";
+
   return (
-    <div
+    <article
       className={cn(
-        "rounded-card border border-[#E8CFC4] bg-[#FDF9F7] p-5 shadow-xs relative overflow-hidden space-y-3.5",
+        "rounded-panel border border-[#E5D0C6] bg-surface p-5 space-y-4 shadow-subtle",
         className
       )}
     >
       <div className="flex items-start justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <div className="p-2 rounded-control bg-[#F2DDD3] text-[#85553F] shrink-0">
-            <AlertTriangle className="h-4 w-4" />
+        <div className="flex items-start gap-2.5 min-w-0">
+          <div className="h-8 w-8 rounded-control bg-warm-soft text-warm flex items-center justify-center shrink-0 mt-0.5">
+            <AlertTriangle className="h-4 w-4" strokeWidth={1.6} />
           </div>
-          <div>
-            <span className="text-[10px] font-mono uppercase tracking-wider text-[#85553F] font-semibold block">
-              High-Confidence Misconception
-            </span>
-            <h4 className="text-sm font-semibold text-brandText-primary">{topicTitle}</h4>
+          <div className="min-w-0">
+            <p className="text-xs text-warm font-medium">High-confidence mistake</p>
+            <h4 className="text-sm font-medium text-brandText-primary mt-0.5 leading-snug">
+              {topicTitle}
+            </h4>
           </div>
         </div>
 
-        <span className="rounded-full bg-surface text-[#85553F] border border-[#E8CFC4] px-2.5 py-0.5 text-[10px] font-mono font-medium shrink-0">
-          Certainty: {confidence.toUpperCase()}
-        </span>
+        <StatusBadge variant="warm" label={confidenceLabel} className="shrink-0" />
       </div>
 
-      <div className="space-y-3 text-xs">
-        {studentResponse && (
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 bg-surface p-3 rounded-control border border-brandBorder">
-            <div>
-              <span className="text-[10px] font-mono text-[#B84A39] block mb-1 uppercase tracking-wider font-medium">
-                Your Answer (High Certainty):
-              </span>
-              <p className="text-brandText-primary text-[11px] bg-surface-subtle p-2 rounded border border-brandBorder">
-                &ldquo;{studentResponse}&rdquo;
-              </p>
+      {studentResponse && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+          <div className="rounded-control bg-status-dangerSoft/60 border border-[#E4C9C7] p-3 space-y-1">
+            <p className="font-medium text-status-danger">Your answer</p>
+            <p className="text-brandText-primary leading-relaxed">&ldquo;{studentResponse}&rdquo;</p>
+          </div>
+
+          {correctAnswer && (
+            <div className="rounded-control bg-surface-subtle border border-brandBorder p-3 space-y-1">
+              <p className="font-medium text-accent">Reference answer</p>
+              <p className="text-brandText-primary leading-relaxed">{correctAnswer}</p>
             </div>
-            {correctAnswer && (
-              <div>
-                <span className="text-[10px] font-mono text-accent block mb-1 uppercase tracking-wider font-medium">
-                  Verified Ground Truth:
-                </span>
-                <p className="text-brandText-primary text-[11px] bg-surface-subtle p-2 rounded border border-brandBorder">
-                  &ldquo;{correctAnswer}&rdquo;
-                </p>
-              </div>
-            )}
-          </div>
-        )}
+          )}
+        </div>
+      )}
 
-        {misconceptionRationale && (
-          <div className="text-brandText-secondary bg-surface p-3 rounded-control border border-brandBorder text-xs leading-relaxed">
-            <span className="font-semibold text-brandText-primary block mb-1 font-mono text-[10px] uppercase tracking-wider">
-              Diagnosed Misconception:
-            </span>
-            {misconceptionRationale}
-          </div>
-        )}
+      {misconceptionRationale && (
+        <div className="text-xs leading-relaxed text-brandText-secondary bg-surface-subtle/60 border border-brandBorder rounded-control p-3 space-y-1">
+          <p className="font-medium text-brandText-primary">Why this was flagged</p>
+          <p>{misconceptionRationale}</p>
+        </div>
+      )}
 
-        {citation && citation.quote && (
-          <div className="mt-2">
-            <CitationBadge
-              documentName={citation.documentName}
-              pageStart={citation.pageStart}
-              pageEnd={citation.pageEnd}
-              sectionHeading={citation.sectionHeading}
-              quote={citation.quote}
-              isQuoteVerified={citation.isQuoteVerified}
-              defaultExpanded={true}
-            />
-          </div>
-        )}
+      {citation && (citation.quote || citation.documentName) && (
+        <CitationBadge
+          documentName={citation.documentName}
+          pageStart={citation.pageStart}
+          pageEnd={citation.pageEnd}
+          sectionHeading={citation.sectionHeading}
+          quote={citation.quote}
+          isQuoteVerified={citation.isQuoteVerified}
+          defaultExpanded={false}
+        />
+      )}
 
-        <div className="pt-2 border-t border-[#E8CFC4]/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-center gap-2 text-brandText-secondary">
-            <Sparkles className="h-3.5 w-3.5 text-accent shrink-0" />
-            <span className="text-[11px]">{remedyAction}</span>
-          </div>
+      <div className="pt-3 border-t border-brandBorder flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <p className="text-xs text-brandText-secondary leading-relaxed">{remedyAction}</p>
 
-          <Link href="/diagnostic" className="shrink-0">
+        <div className="flex items-center gap-2 shrink-0">
+          <Button
+            type="button"
+            variant="quiet"
+            size="sm"
+            onClick={() => openCopilot({ id: topicId, title: topicTitle })}
+          >
+            <MessageSquare className="h-3.5 w-3.5" strokeWidth={1.6} />
+            <span>Ask assistant</span>
+          </Button>
+          <Link href={retestHref}>
             <Button variant="secondary" size="sm">
               <span>Retest topic</span>
-              <ArrowRight className="h-3 w-3" />
+              <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.6} />
             </Button>
           </Link>
         </div>
       </div>
-    </div>
+    </article>
   );
 }

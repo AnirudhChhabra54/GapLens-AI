@@ -176,7 +176,17 @@ export async function POST(request: Request) {
       workspace = createdWorkspace;
     }
 
-    // 3. Fetch initial materials and topics
+    // 3. Fetch all workspaces owned by this user for immediate workspace switcher hydration
+    const { data: allWorkspaces } = await admin
+      .from("workspaces")
+      .select("*")
+      .eq("user_id", user.id)
+      .order("created_at", { ascending: true });
+
+    const workspaces =
+      Array.isArray(allWorkspaces) && allWorkspaces.length > 0 ? allWorkspaces : [workspace];
+
+    // 4. Fetch initial materials and topics
     const { data: documents } = await admin
       .from("documents")
       .select("*")
@@ -198,6 +208,7 @@ export async function POST(request: Request) {
       success: true,
       profile,
       workspace,
+      workspaces,
       documents: documents || [],
       topics: topics || [],
       prerequisites: prerequisites || [],
