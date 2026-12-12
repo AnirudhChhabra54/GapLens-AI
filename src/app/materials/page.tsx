@@ -1,59 +1,80 @@
 "use client";
 
 // ==============================================================================
-// GapLens AI — Screen 3: Materials, Ingestion Pipeline & Topic Hierarchy
-// File: src/app/materials/page.tsx
-// Redesigned: Editorial light-first palette, clean document table, compact upload
-// dropzone, and integrated dependency map / curriculum outline view.
+// GapLens AI — Screen 3: Course Materials & 3D Prerequisite Map
+// Real drag-and-drop uploads via /api/upload/sign -> /api/documents/process,
+// zero simulated fake-progress timers, two-step delete confirmation,
+// past-paper mapping review, OCR text resolution, and 3D/Outline curriculum views.
 // ==============================================================================
 
-import React, { useState, useRef, useEffect } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import {
-  UploadCloud,
-  FileText,
-  CheckCircle2,
   AlertTriangle,
+  ArrowRight,
+  BookOpen,
+  FileText,
+  FileUp,
+  GitBranch,
+  Layers,
+  Loader2,
   RefreshCw,
   Trash2,
-  Layers,
-  GitBranch,
-  BookOpen,
-  Filter,
-  FileCheck,
-  ChevronDown,
-  ChevronUp,
-  FileUp,
-  Sparkles,
+  UploadCloud,
   X,
 } from "lucide-react";
 import { useWorkspace } from "@/components/workspace-context";
 import { PrerequisiteGraph } from "@/components/prerequisite-graph";
 import { computeTopicExamWeights } from "@/lib/algorithms/topic-mapper";
-import { DEMO_DOCUMENTS, DEMO_PREREQUISITES } from "@/lib/demo/os-cs301-fixture";
+import { supabase } from "@/lib/supabase/client";
+import { readJsonResponse } from "@/lib/http";
 import type { DocumentRow } from "@/types/database";
-import { Card, PageHeader, StatusBadge, Button } from "@/components/ui/design-system";
+import {
+  Button,
+  Card,
+  EmptyState,
+  InlineNotice,
+  PageHeader,
+  ProgressBar,
+  StatusBadge,
+} from "@/components/ui/design-system";
+import { cn } from "@/lib/utils";
 
 const SAFE_BASE64_FALLBACK_BYTES = 4 * 1024 * 1024;
+const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 
-async function readJsonResponse(res: Response): Promise<any> {
-  const text = await res.text();
-  if (!text) return {};
-  try {
-    return JSON.parse(text);
-  } catch {
-    return {
-      error:
-        res.status === 413
-          ? "The document is too large to process. Please upload a smaller file or try again."
-          : `Unexpected server response (${res.status}). Please retry.`,
-    };
-  }
-}
+const SAMPLE_MARKDOWN_NOTE = `# Operating Systems: Memory Barriers & TLB Summary
+
+## 1. Store-Buffer Reordering and Peterson's Algorithm
+On modern superscalar multicore processors, compilers and hardware may reorder independent store and load instructions. Without explicit memory fences (memory barriers) or atomic hardware instructions such as test-and-set or compare-and-swap, Peterson's algorithm cannot guarantee mutual exclusion.
+
+## 2. TLB Miss vs Page Fault
+A TLB miss occurs when the virtual-to-physical translation is absent from the Translation Lookaside Buffer. The hardware page-table walker resolves a TLB miss by traversing multi-level page tables in DRAM. A page fault occurs only when the page table entry valid bit is 0, trapping into the OS kernel to fetch the missing page from secondary storage.
+`;
+
+type PipelineStage =
+  | "idle"
+  | "uploaded"
+  | "extracting"
+  | "chunking"
+  | "embedding"
+  | "indexed"
+  | "needs_ocr"
+  | "failed";
+
+const PIPELINE_STEPS: Array<{ id: PipelineStage; label: string; desc: string }> = [
+  { id: "uploaded", label: "Upload", desc: "Transferring file" },
+  { id: "extracting", label: "Extract text", desc: "Preserving pages" },
+  { id: "chunking", label: "Split sections", desc: "Heading-aware chunks" },
+  { id: "embedding", label: "Index vectors", desc: "Search preparation" },
+  { id: "indexed", label: "Ready", desc: "Available for assessments" },
+];
 
 export default function MaterialsPage() {
   const {
     workspace,
-    documents: initialDocs,
+    profile,
+    documents: contextDocs,
     topics,
     prerequisites,
     setWorkspaceTopics,
@@ -61,13 +82,18 @@ export default function MaterialsPage() {
     setWorkspacePrerequisites,
     isDemo,
   } = useWorkspace();
-  const [documents, setDocuments] = useState<DocumentRow[]>(initialDocs || DEMO_DOCUMENTS);
+
+  const [documents, setDocuments] = useState<DocumentRow[]>(contextDocs || []);
   const [docFilter, setDocFilter] = useState<"all" | "syllabus" | "material" | "past_paper">("all");
   const [activeTab, setActiveTab] = useState<"dag" | "outline">("dag");
   const [showUploadArea, setShowUploadArea] = useState(false);
+  const [isDragActive, setIsDragActive] = useState(false);
+
   const [isExtractingTopics, setIsExtractingTopics] = useState(false);
   const [isMappingPapers, setIsMappingPapers] = useState(false);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   // OCR resolution modal state
   const [ocrModalOpen, setOcrModalOpen] = useState(false);
@@ -75,59 +101,82 @@ export default function MaterialsPage() {
   const [ocrInputText, setOcrInputText] = useState("");
   const [isResolvingOcr, setIsResolvingOcr] = useState(false);
 
-  // Topic Tree state (from GET /api/topics/tree)
+  // Topic tree outline state
   const [topicTree, setTopicTree] = useState<any[] | null>(null);
   const [loadingTree, setLoadingTree] = useState(false);
 
-  // Past-paper mapping verification state (for needs_review items)
+  // Past-paper mapping verification state
   const [mappedQuestionsReview, setMappedQuestionsReview] = useState<any[]>([]);
   const [showReviewPanel, setShowReviewPanel] = useState(false);
 
-  // Sync with context initialDocs
-  useEffect(() => {
-    setDocuments(initialDocs || []);
-  }, [initialDocs]);
-
-  // Upload simulation and real processing state
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  // Real upload state
   const [isUploading, setIsUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
-  const [stateMachineStage, setStateMachineStage] = useState<
-    "idle" | "uploaded" | "extracting" | "chunking" | "embedding" | "indexed" | "needs_ocr"
-  >("idle");
-  const [uploadFilename, setUploadFilename] = useState<string>("");
-  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [stateMachineStage, setStateMachineStage] = useState<PipelineStage>("idle");
+  const [uploadFilename, setUploadFilename] = useState("");
+  const lastFailedFileRef = useRef<File | null>(null);
 
-  // Filter documents
-  const filteredDocs = documents.filter((d) => {
-    if (docFilter === "all") return true;
-    return d.doc_type === docFilter;
-  });
+  useEffect(() => {
+    setDocuments(contextDocs || []);
+  }, [contextDocs]);
 
-  // Real document upload and extraction pipeline (/api/upload/sign -> /api/documents/process)
+  // Default narrow mobile viewports to accessible outline view (map remains one tap away)
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      if (window.location.hash === "#dependency-map") {
+        setActiveTab("dag");
+      } else if (window.innerWidth < 768) {
+        setActiveTab("outline");
+      }
+    }
+  }, []);
+
+  // Escape closes OCR modal
+  useEffect(() => {
+    if (!ocrModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOcrModalOpen(false);
+        setOcrTargetDoc(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [ocrModalOpen]);
+
+  const filteredDocs = documents.filter((d) =>
+    docFilter === "all" ? true : d.doc_type === docFilter
+  );
+
   const handleRealFileUpload = async (file: File) => {
     if (!file) return;
 
     const allowedTypes = ["application/pdf", "text/plain", "text/markdown"];
     const ext = file.name.split(".").pop()?.toLowerCase();
     const isAllowedExt = ext === "pdf" || ext === "txt" || ext === "md";
-    const mime = file.type || (ext === "pdf" ? "application/pdf" : ext === "md" ? "text/markdown" : "text/plain");
+    const mime =
+      file.type ||
+      (ext === "pdf" ? "application/pdf" : ext === "md" ? "text/markdown" : "text/plain");
 
     if (!isAllowedExt && !allowedTypes.includes(mime)) {
-      setUploadError("Unsupported file format. Please upload a PDF, TXT, or Markdown document.");
+      setShowUploadArea(true);
+      setUploadError("Unsupported file type. Upload a PDF, TXT, or Markdown (.md) file.");
       return;
     }
 
-    if (file.size > 50 * 1024 * 1024) {
-      setUploadError("File exceeds maximum allowed size of 50MB.");
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setShowUploadArea(true);
+      setUploadError("File exceeds the 50 MB size limit.");
       return;
     }
 
+    lastFailedFileRef.current = file;
     setShowUploadArea(true);
     setIsUploading(true);
     setUploadProgress(15);
     setUploadFilename(file.name);
     setUploadError(null);
+    setActionSuccess(null);
     setStateMachineStage("uploaded");
 
     try {
@@ -137,12 +186,12 @@ export default function MaterialsPage() {
         ? "past_paper"
         : "material";
 
-      // Step 1: Request presigned storage upload path
+      // Step 1: Request signed storage upload path
       const signRes = await fetch("/api/upload/sign", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          workspaceId: workspace?.id || "10000000-0000-0000-0000-000000000001",
+          workspaceId: workspace.id,
           filename: file.name,
           fileType: mime,
           declaredSizeBytes: file.size,
@@ -158,54 +207,75 @@ export default function MaterialsPage() {
       setUploadProgress(35);
       setStateMachineStage("extracting");
 
-      // Step 2: Attempt direct storage upload to bypass Vercel 4.5MB payload limit
+      // Step 2: Direct storage upload via signed token (preferred) or signed PUT URL
       let uploadedDirectly = false;
-      if (signData.uploadUrl && !signData.uploadUrl.includes("mock-storage")) {
-        try {
-          const uploadRes = await fetch(signData.uploadUrl, {
-            method: "PUT",
-            headers: { "Content-Type": mime },
-            body: file,
-          });
-          if (uploadRes.ok) {
-            uploadedDirectly = true;
+      let directUploadError: string | null = null;
+      if (signData.uploadUrl && !String(signData.uploadUrl).includes("mock-storage")) {
+        if (signData.uploadToken && signData.storagePath) {
+          try {
+            const { error: signedErr } = await supabase.storage
+              .from(signData.bucket || "documents")
+              .uploadToSignedUrl(signData.storagePath, signData.uploadToken, file, {
+                contentType: mime,
+              });
+            if (!signedErr) {
+              uploadedDirectly = true;
+            } else {
+              directUploadError = signedErr.message;
+            }
+          } catch (err) {
+            directUploadError = err instanceof Error ? err.message : String(err);
           }
-        } catch {
-          // Direct PUT failed or offline; continue to Base64 payload fallback
+        }
+
+        if (!uploadedDirectly) {
+          try {
+            const uploadRes = await fetch(signData.uploadUrl, {
+              method: "PUT",
+              headers: { "Content-Type": mime },
+              body: file,
+            });
+            if (uploadRes.ok) {
+              uploadedDirectly = true;
+              directUploadError = null;
+            } else {
+              const errBody = await uploadRes.text().catch(() => "");
+              directUploadError = `HTTP ${uploadRes.status}${errBody ? `: ${errBody.slice(0, 140)}` : ""}`;
+            }
+          } catch (err) {
+            directUploadError = err instanceof Error ? err.message : String(err);
+          }
         }
       }
 
-      let base64Data: string | undefined = undefined;
-      // Read base64 payload when inline fallback is safe (<4MB) or when direct storage upload did not succeed
-      if (!uploadedDirectly || file.size <= SAFE_BASE64_FALLBACK_BYTES) {
-        try {
-          base64Data = await new Promise<string>((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onload = () => {
-              const result = reader.result as string;
-              const base64 = result.includes(",") ? result.split(",")[1] : result;
-              resolve(base64);
-            };
-            reader.onerror = () => reject(new Error("Failed to read local file contents."));
-            reader.readAsDataURL(file);
-          });
-        } catch {
-          if (!uploadedDirectly) {
-            throw new Error("Failed to read local file contents.");
-          }
-        }
+      let base64Data: string | undefined;
+      if (!uploadedDirectly && file.size > SAFE_BASE64_FALLBACK_BYTES) {
+        throw new Error(
+          `Direct storage upload did not succeed for this file (>4 MB)${directUploadError ? ` (${directUploadError})` : ""}. Check storage configuration and retry.`
+        );
+      }
+      if (!uploadedDirectly && file.size <= SAFE_BASE64_FALLBACK_BYTES) {
+        base64Data = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => {
+            const result = reader.result as string;
+            resolve(result.includes(",") ? result.split(",")[1] : result);
+          };
+          reader.onerror = () => reject(new Error("Could not read the selected file."));
+          reader.readAsDataURL(file);
+        });
       }
 
-      setUploadProgress(60);
+      setUploadProgress(65);
       setStateMachineStage("chunking");
 
-      // Step 3: Run real extraction, heading-aware chunking, and embedding
+      // Step 3: Run real text extraction, chunking, and embedding
       const processRes = await fetch("/api/documents/process", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           documentId: signData.documentId,
-          workspaceId: workspace?.id,
+          workspaceId: workspace.id,
           filename: file.name,
           storagePath: signData.storagePath,
           docType,
@@ -219,15 +289,16 @@ export default function MaterialsPage() {
       if (processData.status === "needs_ocr") {
         setUploadProgress(100);
         setStateMachineStage("needs_ocr");
-        setUploadError(processData.ocrReason || "Scanned image PDF detected (<50 chars/page). OCR processing required.");
-        setIsUploading(false);
-
+        setUploadError(
+          processData.ocrReason ||
+            "This PDF appears to contain scanned images without selectable text. Paste OCR text to index it."
+        );
         const ocrDoc: DocumentRow = {
           id: signData.documentId,
-          workspace_id: workspace?.id || "10000000-0000-0000-0000-000000000001",
-          user_id: "00000000-0000-0000-0000-000000000001",
+          workspace_id: workspace.id,
+          user_id: profile.id,
           filename: file.name,
-          storage_path: signData.storagePath || `demo/${file.name}`,
+          storage_path: signData.storagePath || `uploads/${file.name}`,
           file_type: mime,
           declared_size_bytes: file.size,
           doc_type: docType,
@@ -236,7 +307,7 @@ export default function MaterialsPage() {
           extracted_char_count: processData.extractedCharCount || 0,
           chunk_count: 0,
           current_checkpoint: { step: "needs_ocr" },
-          error_message: processData.ocrReason,
+          error_message: processData.ocrReason || null,
           parser_version: "unpdf-v2.2",
           index_version: 1,
           created_at: new Date().toISOString(),
@@ -254,49 +325,51 @@ export default function MaterialsPage() {
         throw new Error(processData.error || "Document processing failed.");
       }
 
-      setUploadProgress(85);
-      setStateMachineStage("embedding");
+      setUploadProgress(100);
+      setStateMachineStage("indexed");
+      lastFailedFileRef.current = null;
 
-      setTimeout(() => {
-        setUploadProgress(100);
-        setStateMachineStage("indexed");
-        setIsUploading(false);
+      const newDoc: DocumentRow = {
+        id: processData.documentId || signData.documentId,
+        workspace_id: workspace.id,
+        user_id: profile.id,
+        filename: file.name,
+        storage_path: signData.storagePath || `uploads/${file.name}`,
+        file_type: mime,
+        declared_size_bytes: file.size,
+        doc_type: docType,
+        status: "indexed",
+        page_count: processData.pageCount || 1,
+        extracted_char_count: processData.extractedCharCount || 0,
+        chunk_count: processData.chunkCount || 1,
+        current_checkpoint: { step: "indexed", timestamp: new Date().toISOString() },
+        error_message: null,
+        parser_version: "unpdf-v2.2",
+        index_version: 1,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+        ...({ extracted_text: processData.extractedText } as any),
+      };
 
-        const newDoc: DocumentRow = {
-          id: processData.documentId || signData.documentId,
-          workspace_id: workspace?.id || "10000000-0000-0000-0000-000000000001",
-          user_id: "00000000-0000-0000-0000-000000000001",
-          filename: file.name,
-          storage_path: signData.storagePath || `demo/${file.name}`,
-          file_type: mime,
-          declared_size_bytes: file.size,
-          doc_type: docType,
-          status: "indexed",
-          page_count: processData.pageCount || 1,
-          extracted_char_count: processData.extractedCharCount || 0,
-          chunk_count: processData.chunkCount || 1,
-          current_checkpoint: { step: "indexed", timestamp: new Date().toISOString() },
-          error_message: null,
-          parser_version: "unpdf-v2.2",
-          index_version: 1,
-          created_at: new Date().toISOString(),
-          updated_at: new Date().toISOString(),
-          ...({ extracted_text: processData.extractedText } as any),
-        };
-        setDocuments((prev) => {
-          const nextDocs = [newDoc, ...prev];
-          setWorkspaceDocuments(nextDocs);
-          return nextDocs;
-        });
-      }, 350);
-    } catch (err: any) {
+      setDocuments((prev) => {
+        const nextDocs = [newDoc, ...prev.filter((d) => d.id !== newDoc.id)];
+        setWorkspaceDocuments(nextDocs);
+        return nextDocs;
+      });
+      setActionSuccess(
+        `Indexed "${file.name}" (${newDoc.page_count} page${newDoc.page_count === 1 ? "" : "s"}, ${newDoc.chunk_count} chunk${newDoc.chunk_count === 1 ? "" : "s"}).`
+      );
+    } catch (err) {
+      setStateMachineStage("failed");
+      setUploadProgress(0);
+      setUploadError(
+        err instanceof Error ? err.message : "Failed to upload and process the document."
+      );
+    } finally {
       setIsUploading(false);
-      setStateMachineStage("idle");
-      setUploadError(err?.message || "Failed to process document upload.");
     }
   };
 
-  // Connected syllabus extraction
   const handleExtractTopics = async (docId?: string) => {
     setIsExtractingTopics(true);
     setActionSuccess(null);
@@ -307,12 +380,12 @@ export default function MaterialsPage() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          workspaceId: workspace?.id || "10000000-0000-0000-0000-000000000001",
+          workspaceId: workspace.id,
           documentId: docId,
           syllabusText: (targetDoc as any)?.extracted_text || undefined,
         }),
       });
-      const data = await res.json();
+      const data = await readJsonResponse(res);
       if (!res.ok || !data.success) {
         throw new Error(data.error || "Failed to extract syllabus topics.");
       }
@@ -322,18 +395,16 @@ export default function MaterialsPage() {
           setWorkspacePrerequisites(data.prerequisites);
         }
         setActionSuccess(
-          `Extracted ${data.topics.length} topics and ${data.prerequisites?.length || 0} prerequisite dependencies from syllabus!`
+          `Extracted ${data.topics.length} topic${data.topics.length === 1 ? "" : "s"} and ${data.prerequisites?.length || 0} prerequisite link${(data.prerequisites?.length || 0) === 1 ? "" : "s"}.`
         );
-        setActiveTab("outline");
       }
-    } catch (err: any) {
-      setUploadError(err.message || "Failed to extract syllabus topics.");
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : "Failed to extract syllabus topics.");
     } finally {
       setIsExtractingTopics(false);
     }
   };
 
-  // Connected past paper question mapping
   const handleMapPastPaper = async (paperDoc: DocumentRow) => {
     setIsMappingPapers(true);
     setActionSuccess(null);
@@ -343,31 +414,30 @@ export default function MaterialsPage() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          workspaceId: workspace?.id || "10000000-0000-0000-0000-000000000001",
+          workspaceId: workspace.id,
           documentId: paperDoc.id,
           topics,
           paperText: (paperDoc as any)?.extracted_text || undefined,
         }),
       });
-      const data = await res.json();
+      const data = await readJsonResponse(res);
       if (!res.ok || !data.success) {
         throw new Error(data.error || "Failed to map past-paper questions.");
       }
-      if (data.examWeights && Array.isArray(data.examWeights)) {
+      if (Array.isArray(data.examWeights)) {
         const weightMap = new Map<string, { examFrequency: number; examTotalMarks: number; examWeight: number }>(
           data.examWeights.map((w: any) => [w.topicId, w])
         );
         const updatedTopics = topics.map((t) => {
           const w = weightMap.get(t.id);
-          if (w) {
-            return {
-              ...t,
-              exam_frequency: w.examFrequency,
-              exam_total_marks: w.examTotalMarks,
-              exam_weight: w.examWeight,
-            };
-          }
-          return t;
+          return w
+            ? {
+                ...t,
+                exam_frequency: w.examFrequency,
+                exam_total_marks: w.examTotalMarks,
+                exam_weight: w.examWeight,
+              }
+            : t;
         });
         setWorkspaceTopics(updatedTopics);
       }
@@ -379,118 +449,53 @@ export default function MaterialsPage() {
       }
       setActionSuccess(
         data.needsReviewCount > 0
-          ? `Mapped ${data.mappedCount} past-paper questions (${data.needsReviewCount} flagged for manual review below).`
-          : `Mapped ${data.mappedCount} past-paper questions to syllabus topics and updated exam weights!`
+          ? `Mapped ${data.mappedCount} question${data.mappedCount === 1 ? "" : "s"} (${data.needsReviewCount} flagged for manual review).`
+          : `Mapped ${data.mappedCount} past-paper question${data.mappedCount === 1 ? "" : "s"} and updated topic weights.`
       );
-    } catch (err: any) {
-      setUploadError(err.message || "Failed to map past paper.");
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : "Failed to map past paper.");
     } finally {
       setIsMappingPapers(false);
     }
   };
 
-  // Demo file upload simulation
-  const handleSimulateUpload = (fileName: string, isOcrDemo = false) => {
-    setShowUploadArea(true);
-    setIsUploading(true);
-    setUploadProgress(10);
-    setUploadFilename(fileName);
-    setUploadError(null);
-    setStateMachineStage("uploaded");
-
-    setTimeout(() => {
-      setUploadProgress(35);
-      setStateMachineStage("extracting");
-
-      setTimeout(() => {
-        if (isOcrDemo) {
-          setUploadProgress(50);
-          setStateMachineStage("needs_ocr");
-          setIsUploading(false);
-          return;
-        }
-
-        setUploadProgress(65);
-        setStateMachineStage("chunking");
-
-        setTimeout(() => {
-          setUploadProgress(85);
-          setStateMachineStage("embedding");
-
-          setTimeout(() => {
-            setUploadProgress(100);
-            setStateMachineStage("indexed");
-            setIsUploading(false);
-
-            const newDoc: DocumentRow = {
-              id: crypto.randomUUID(),
-              workspace_id: workspace?.id || "10000000-0000-0000-0000-000000000001",
-              user_id: "00000000-0000-0000-0000-000000000001",
-              filename: fileName,
-              storage_path: `demo/${fileName}`,
-              file_type: "application/pdf",
-              declared_size_bytes: 450000,
-              doc_type: fileName.toLowerCase().includes("syllabus")
-                ? "syllabus"
-                : fileName.toLowerCase().includes("exam")
-                ? "past_paper"
-                : "material",
-              status: "indexed",
-              page_count: 12,
-              extracted_char_count: 18400,
-              chunk_count: 6,
-              current_checkpoint: {},
-              error_message: null,
-              parser_version: "1.0",
-              index_version: 1,
-              created_at: new Date().toISOString(),
-              updated_at: new Date().toISOString(),
-            };
-
-            setDocuments((prev) => {
-              const nextDocs = [newDoc, ...prev];
-              setWorkspaceDocuments(nextDocs);
-              return nextDocs;
-            });
-          }, 500);
-        }, 500);
-      }, 500);
-    }, 500);
-  };
-
   const handleDeleteDoc = async (id: string) => {
+    setUploadError(null);
     if (!isDemo && workspace?.id) {
       try {
-        const res = await fetch(`/api/documents/${id}?workspaceId=${workspace.id}`, {
-          method: "DELETE",
-        });
+        const res = await fetch(
+          `/api/documents/${encodeURIComponent(id)}?workspaceId=${encodeURIComponent(workspace.id)}`,
+          { method: "DELETE" }
+        );
         if (!res.ok) {
           const data = await readJsonResponse(res);
-          setUploadError(data.error || "Failed to delete document from database.");
+          setUploadError(data.error || "Failed to delete document.");
           return;
         }
-      } catch (err: any) {
-        setUploadError(err.message || "Failed to delete document.");
+      } catch (err) {
+        setUploadError(err instanceof Error ? err.message : "Failed to delete document.");
         return;
       }
     }
     const nextDocs = documents.filter((d) => d.id !== id);
     setDocuments(nextDocs);
     setWorkspaceDocuments(nextDocs);
+    setConfirmDeleteId(null);
     setActionSuccess("Document removed.");
   };
 
   const handleReindexDoc = async (id: string) => {
+    setUploadError(null);
     if (!isDemo && workspace?.id) {
       try {
-        const res = await fetch(`/api/documents/${id}/reindex`, {
+        const res = await fetch(`/api/documents/${encodeURIComponent(id)}/reindex`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ workspaceId: workspace.id }),
         });
         const data = await readJsonResponse(res);
         if (!res.ok || !data.success) {
-          setUploadError(data.error || "Failed to reindex document.");
+          setUploadError(data.error || "Failed to re-index document.");
           return;
         }
         const nextDocs = documents.map((d) =>
@@ -506,10 +511,10 @@ export default function MaterialsPage() {
         );
         setDocuments(nextDocs);
         setWorkspaceDocuments(nextDocs);
-        setActionSuccess("Document re-indexed successfully.");
+        setActionSuccess("Document re-indexed.");
         return;
-      } catch (err: any) {
-        setUploadError(err.message || "Failed to reindex document.");
+      } catch (err) {
+        setUploadError(err instanceof Error ? err.message : "Failed to re-index document.");
         return;
       }
     }
@@ -518,11 +523,11 @@ export default function MaterialsPage() {
     );
     setDocuments(nextDocs);
     setWorkspaceDocuments(nextDocs);
-    setActionSuccess("Document re-indexed.");
+    setActionSuccess("Sample document marked indexed locally.");
   };
 
   const handleResolveOcr = async () => {
-    if (!ocrTargetDoc || !ocrInputText.trim() || !workspace?.id) return;
+    if (!ocrTargetDoc || !ocrInputText.trim()) return;
     setIsResolvingOcr(true);
     setUploadError(null);
     try {
@@ -557,12 +562,12 @@ export default function MaterialsPage() {
       setDocuments(nextDocs);
       setWorkspaceDocuments(nextDocs);
       setStateMachineStage("indexed");
-      setActionSuccess(`OCR text resolved. Document indexed with ${data.chunkCount || 0} chunks.`);
+      setActionSuccess(`OCR text indexed with ${data.chunkCount || 0} chunk${data.chunkCount === 1 ? "" : "s"}.`);
       setOcrModalOpen(false);
       setOcrTargetDoc(null);
       setOcrInputText("");
-    } catch (err: any) {
-      setUploadError(err.message || "Failed to resolve OCR.");
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : "Failed to process OCR text.");
     } finally {
       setIsResolvingOcr(false);
     }
@@ -572,13 +577,13 @@ export default function MaterialsPage() {
     if (!workspace?.id) return;
     setLoadingTree(true);
     try {
-      const res = await fetch(`/api/topics/tree?workspaceId=${workspace.id}`);
-      const data = await res.json();
-      if (res.ok && data.tree) {
+      const res = await fetch(`/api/topics/tree?workspaceId=${encodeURIComponent(workspace.id)}`);
+      const data = await readJsonResponse(res);
+      if (res.ok && Array.isArray(data.tree)) {
         setTopicTree(data.tree);
       }
     } catch {
-      // Fallback to flat outline
+      // Fallback to flat unit outline
     } finally {
       setLoadingTree(false);
     }
@@ -591,309 +596,503 @@ export default function MaterialsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTab, workspace?.id, topics.length]);
 
-  // Group topics by Unit for Outline View
   const unitsMap = new Map<string, typeof topics>();
   for (const t of topics) {
-    const unit = t.unit_module || workspace?.title || "Core Curriculum";
+    const unit = t.unit_module || workspace?.title || "Core curriculum";
     if (!unitsMap.has(unit)) unitsMap.set(unit, []);
     unitsMap.get(unit)!.push(t);
   }
 
+  const showPipeline = isUploading || (stateMachineStage !== "idle" && stateMachineStage !== "failed");
+
   return (
-    <div className="space-y-8 max-w-7xl mx-auto">
-      {/* =========================================================================
-          PAGE HEADER
-          ========================================================================= */}
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-6 border-b border-brandBorder">
+    <div className="space-y-8">
+      {/* Header */}
+      <div className="pb-6 border-b border-brandBorder">
         <PageHeader
           title="Course materials"
-          description="Manage the notes, syllabus and past papers used to build your course map and source-backed assessments."
+          description="Manage the notes, syllabus, and past papers used to build your prerequisite map and source-backed assessments."
+          action={
+            <Button
+              type="button"
+              variant={showUploadArea ? "secondary" : "primary"}
+              onClick={() => setShowUploadArea((prev) => !prev)}
+            >
+              <FileUp className="h-4 w-4" strokeWidth={1.6} />
+              <span>{showUploadArea ? "Hide uploader" : "Upload material"}</span>
+            </Button>
+          }
         />
-
-        <div className="flex items-center gap-3">
-          <Button
-            variant={showUploadArea ? "secondary" : "primary"}
-            onClick={() => setShowUploadArea(!showUploadArea)}
-            className="shrink-0"
-          >
-            <FileUp className="h-4 w-4" />
-            <span>{showUploadArea ? "Hide upload area" : "Upload material"}</span>
-          </Button>
-        </div>
       </div>
 
-      {/* =========================================================================
-          COMPACT UPLOAD DROPZONE & INGESTION PIPELINE (Expandable)
-          ========================================================================= */}
-      {showUploadArea && (
-        <Card className="border-dashed border-2 border-brandBorder bg-surface-subtle">
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-            {/* Drop area */}
-            <div className="lg:col-span-2 flex flex-col items-center justify-center p-6 text-center space-y-3">
-              <div className="h-12 w-12 rounded-full bg-accent-soft text-accent flex items-center justify-center">
-                <UploadCloud className="h-6 w-6" />
-              </div>
+      {/* Notifications */}
+      {actionSuccess && (
+        <InlineNotice
+          variant="success"
+          action={
+            <div className="flex items-center gap-3">
+              {mappedQuestionsReview.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowReviewPanel((p) => !p)}
+                  className="text-xs font-medium underline"
+                >
+                  {showReviewPanel ? "Hide review" : `Review mappings (${mappedQuestionsReview.length})`}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setActionSuccess(null)}
+                aria-label="Dismiss notification"
+                className="text-xs hover:opacity-75"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          }
+        >
+          {actionSuccess}
+        </InlineNotice>
+      )}
 
-              <div>
-                <h3 className="text-sm font-semibold text-brandText-primary">
-                  Drop a file here or choose a file
-                </h3>
-                <p className="text-xs text-brandText-secondary mt-1">
-                  Supported formats: PDF, TXT, Markdown (up to 50MB)
+      {uploadError && !showUploadArea && (
+        <InlineNotice variant="danger">{uploadError}</InlineNotice>
+      )}
+
+      {/* Compact Expandable Upload Panel with Real Drag-and-Drop */}
+      {showUploadArea && (
+        <Card className={cn("space-y-5", isDragActive && "border-accent bg-accent-soft/20")}>
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              setIsDragActive(true);
+            }}
+            onDragLeave={(e) => {
+              e.preventDefault();
+              setIsDragActive(false);
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              setIsDragActive(false);
+              const file = e.dataTransfer.files?.[0];
+              if (file && !isUploading) {
+                handleRealFileUpload(file);
+              }
+            }}
+            className={cn(
+              "rounded-card border-2 border-dashed p-6 sm:p-8 text-center transition-colors space-y-3",
+              isDragActive
+                ? "border-accent bg-accent-soft/40"
+                : "border-brandBorder-strong bg-surface-subtle/40"
+            )}
+          >
+            <div className="h-10 w-10 rounded-full bg-surface border border-brandBorder text-accent flex items-center justify-center mx-auto">
+              {isUploading ? (
+                <Loader2 className="h-5 w-5 animate-spin" strokeWidth={1.6} />
+              ) : (
+                <UploadCloud className="h-5 w-5" strokeWidth={1.6} />
+              )}
+            </div>
+
+            <div className="space-y-1">
+              <p className="text-sm font-medium text-brandText-primary">
+                {isDragActive
+                  ? "Drop your file to start processing"
+                  : isUploading
+                  ? `Processing ${uploadFilename}...`
+                  : "Drop a file here or choose a file"}
+              </p>
+              <p className="text-xs text-brandText-secondary">
+                Accepts PDF, TXT, and Markdown (.md) files up to 50 MB. Files are extracted, split by heading, and indexed on the server.
+              </p>
+            </div>
+
+            <input
+              type="file"
+              id="file-upload-input"
+              accept=".pdf,.txt,.md,application/pdf,text/plain,text/markdown"
+              className="sr-only"
+              disabled={isUploading}
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) handleRealFileUpload(file);
+                e.target.value = "";
+              }}
+            />
+
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+              <label
+                htmlFor="file-upload-input"
+                className={cn(
+                  "cursor-pointer inline-flex items-center gap-1.5 h-8 px-3 rounded-control text-xs font-medium bg-accent text-white hover:bg-accent-hover transition-colors",
+                  isUploading && "opacity-50 pointer-events-none"
+                )}
+              >
+                <FileUp className="h-3.5 w-3.5" strokeWidth={1.6} />
+                <span>Choose file</span>
+              </label>
+
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                disabled={isUploading}
+                onClick={() => {
+                  const sampleFile = new File(
+                    [SAMPLE_MARKDOWN_NOTE],
+                    "OS_Memory_Barriers_Sample_Note.md",
+                    { type: "text/markdown" }
+                  );
+                  handleRealFileUpload(sampleFile);
+                }}
+              >
+                Upload sample note (.md)
+              </Button>
+            </div>
+
+            {isUploading && (
+              <div className="max-w-sm mx-auto pt-2 space-y-1.5">
+                <ProgressBar value={uploadProgress} label={`Upload progress for ${uploadFilename}`} />
+                <p className="text-xs text-brandText-muted tabular-nums">
+                  Stage: {stateMachineStage} · {uploadProgress}%
                 </p>
               </div>
-
-              <input
-                ref={fileInputRef}
-                type="file"
-                id="file-upload-input"
-                accept=".pdf,.txt,.md,application/pdf,text/plain,text/markdown"
-                className="sr-only"
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) handleRealFileUpload(file);
-                  e.target.value = "";
-                }}
-              />
-
-              <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
-                <label
-                  htmlFor="file-upload-input"
-                  className="cursor-pointer inline-flex items-center gap-1.5 px-3 py-1.5 rounded-control text-xs font-medium bg-accent text-white hover:bg-accent-hover transition-colors shadow-sm"
-                >
-                  <UploadCloud className="h-3.5 w-3.5" />
-                  <span>Choose file</span>
-                </label>
-                <button
-                  type="button"
-                  onClick={() => handleSimulateUpload("Operating_Systems_Midterm_Review.pdf")}
-                  disabled={isUploading}
-                  className="px-3 py-1.5 rounded-control text-xs font-mono text-brandText-secondary bg-surface border border-brandBorder hover:border-brandBorder-strong transition-colors disabled:opacity-50"
-                >
-                  Sample: Review PDF
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSimulateUpload("Scanned_Lecture_Diagrams.pdf", true)}
-                  disabled={isUploading}
-                  className="px-3 py-1.5 rounded-control text-xs font-mono text-[#85553F] bg-[#FAF2EE] border border-[#E8CFC4] hover:bg-[#F3E8E1] transition-colors disabled:opacity-50"
-                >
-                  Sample: Scanned PDF (OCR)
-                </button>
-              </div>
-
-              {uploadError && (
-                <div className="p-3 rounded-control bg-[#FDF0EE] border border-[#F2C9BE] text-[#B84A39] text-xs flex items-center gap-2 text-left w-full mt-3">
-                  <AlertTriangle className="h-4 w-4 shrink-0" />
-                  <span>{uploadError}</span>
-                </div>
-              )}
-            </div>
-
-            {/* Stepper / Status */}
-            <div className="bg-surface rounded-card p-4 border border-brandBorder flex flex-col justify-between space-y-3">
-              <div>
-                <div className="flex items-center justify-between pb-2 border-b border-brandBorder">
-                  <span className="text-xs font-semibold text-brandText-primary">
-                    Processing pipeline
-                  </span>
-                  <span className="text-[11px] font-mono text-brandText-muted">
-                    {isUploading ? "Active" : stateMachineStage === "idle" ? "Idle" : "Complete"}
-                  </span>
-                </div>
-
-                <div className="space-y-2 mt-3 text-xs">
-                  {[
-                    { id: "uploaded", label: "1. Upload", desc: "Storage transfer" },
-                    { id: "extracting", label: "2. Text extraction", desc: "Page-level text" },
-                    { id: "chunking", label: "3. Chunking", desc: "Heading-aware sections" },
-                    { id: "embedding", label: "4. Vector indexing", desc: "768-dim embeddings" },
-                    { id: "indexed", label: "5. Complete", desc: "Ready for RAG & DAG" },
-                  ].map((step, idx) => {
-                    const stages = ["uploaded", "extracting", "chunking", "embedding", "indexed"];
-                    const currentIdx = stages.indexOf(stateMachineStage);
-                    const stepIdx = stages.indexOf(step.id);
-                    const isPast = currentIdx > stepIdx;
-                    const isCurrent = currentIdx === stepIdx;
-
-                    return (
-                      <div
-                        key={step.id}
-                        className={`flex items-center gap-2.5 p-2 rounded-control border text-xs transition-colors ${
-                          isCurrent
-                            ? "border-accent bg-accent-soft/40 text-accent font-medium"
-                            : isPast
-                            ? "border-brandBorder bg-surface-subtle text-brandText-primary"
-                            : "border-transparent text-brandText-muted"
-                        }`}
-                      >
-                        <div
-                          className={`h-4 w-4 rounded-full flex items-center justify-center text-[10px] font-mono shrink-0 ${
-                            isPast
-                              ? "bg-accent text-white"
-                              : isCurrent
-                              ? "bg-accent text-white animate-pulse"
-                              : "bg-surface-muted text-brandText-muted"
-                          }`}
-                        >
-                          {isPast ? "✓" : idx + 1}
-                        </div>
-                        <div className="min-w-0 flex-1 flex items-center justify-between">
-                          <span className="truncate">{step.label}</span>
-                          <span className="text-[10px] text-brandText-muted">{step.desc}</span>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-
-                {stateMachineStage === "needs_ocr" && (
-                  <div className="mt-3 p-2.5 rounded-control bg-[#FAF2EE] border border-[#E8CFC4] text-xs text-[#85553F] space-y-2">
-                    <div>
-                      <strong>Needs OCR:</strong> Scanned image PDF detected (&lt;50 characters per page). Text extraction requires OCR preprocessing.
-                    </div>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => {
-                        const doc = documents.find((d) => d.status === "needs_ocr") || {
-                          id: crypto.randomUUID(),
-                          filename: uploadFilename || "Scanned_Document.pdf",
-                        };
-                        setOcrTargetDoc({ id: doc.id, filename: doc.filename });
-                        setOcrModalOpen(true);
-                      }}
-                      className="text-xs text-[#85553F]"
-                    >
-                      <FileText className="h-3.5 w-3.5" />
-                      <span>Paste extracted OCR text</span>
-                    </Button>
-                  </div>
-                )}
-              </div>
-
-              {isUploading && (
-                <div className="pt-2 border-t border-brandBorder space-y-1">
-                  <div className="flex justify-between text-[11px] font-mono text-brandText-secondary">
-                    <span className="truncate max-w-[160px]">{uploadFilename}</span>
-                    <span>{uploadProgress}%</span>
-                  </div>
-                  <div className="h-1.5 w-full bg-surface-muted rounded-full overflow-hidden">
-                    <div
-                      className="h-full bg-accent transition-all duration-300"
-                      style={{ width: `${uploadProgress}%` }}
-                    />
-                  </div>
-                </div>
-              )}
-            </div>
+            )}
           </div>
+
+          {uploadError && (
+            <InlineNotice
+              variant={stateMachineStage === "needs_ocr" ? "warning" : "danger"}
+              action={
+                stateMachineStage === "needs_ocr" ? (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      const doc = documents.find((d) => d.status === "needs_ocr") || {
+                        id: crypto.randomUUID(),
+                        filename: uploadFilename || "Scanned_Document.pdf",
+                      };
+                      setOcrTargetDoc({ id: doc.id, filename: doc.filename });
+                      setOcrModalOpen(true);
+                    }}
+                  >
+                    Paste OCR text
+                  </Button>
+                ) : lastFailedFileRef.current ? (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      if (lastFailedFileRef.current) {
+                        handleRealFileUpload(lastFailedFileRef.current);
+                      }
+                    }}
+                  >
+                    Retry
+                  </Button>
+                ) : undefined
+              }
+            >
+              {uploadError}
+            </InlineNotice>
+          )}
+
+          {/* Processing details only when an upload is active or just completed */}
+          {showPipeline && (
+            <div className="pt-3 border-t border-brandBorder">
+              <p className="text-xs font-medium text-brandText-secondary mb-2.5">
+                Processing details for {uploadFilename}
+              </p>
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                {PIPELINE_STEPS.map((step, idx) => {
+                  const stageOrder = PIPELINE_STEPS.map((s) => s.id);
+                  const currentIdx = stageOrder.indexOf(stateMachineStage);
+                  const isDone = currentIdx > idx || stateMachineStage === "indexed";
+                  const isCurrent = currentIdx === idx && stateMachineStage !== "indexed";
+
+                  return (
+                    <div
+                      key={step.id}
+                      className={cn(
+                        "rounded-control border p-2.5 text-xs space-y-0.5",
+                        isDone
+                          ? "bg-status-successSoft/60 border-[#C3DCCF] text-brandText-primary"
+                          : isCurrent
+                          ? "bg-accent-soft border-[#C8D6DE] text-accent font-medium"
+                          : "bg-surface-subtle/50 border-brandBorder text-brandText-muted"
+                      )}
+                    >
+                      <p className="font-medium truncate">
+                        {idx + 1}. {step.label}
+                      </p>
+                      <p className="text-[11px] opacity-80 truncate">{step.desc}</p>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </Card>
       )}
 
-      {/* =========================================================================
-          DOCUMENT REPOSITORY TABLE
-          ========================================================================= */}
-      <Card className="space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-brandBorder">
+      {/* Document Repository */}
+      <Card className="p-0 overflow-hidden">
+        <div className="px-5 py-4 border-b border-brandBorder flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
-            <h3 className="text-base font-semibold text-brandText-primary">
-              Indexed materials ({filteredDocs.length})
-            </h3>
+            <h2 className="text-base font-medium text-brandText-primary">
+              Your documents ({filteredDocs.length})
+            </h2>
             <p className="text-xs text-brandText-secondary mt-0.5">
-              Source documents partitioned for RAG retrieval and verified citations.
+              Indexed files supply source quotes for diagnostics and the study assistant.
             </p>
           </div>
 
-          {/* Filter Pills */}
-          <div className="flex items-center gap-1 bg-surface-subtle p-1 rounded-control border border-brandBorder text-xs">
-            {(["all", "syllabus", "material", "past_paper"] as const).map((filter) => (
+          <div
+            role="group"
+            aria-label="Filter documents by type"
+            className="flex flex-wrap items-center gap-1 bg-surface-subtle p-1 rounded-control border border-brandBorder"
+          >
+            {(
+              [
+                { id: "all", label: "All" },
+                { id: "syllabus", label: "Syllabus" },
+                { id: "material", label: "Notes" },
+                { id: "past_paper", label: "Past papers" },
+              ] as const
+            ).map((filter) => (
               <button
-                key={filter}
+                key={filter.id}
                 type="button"
-                onClick={() => setDocFilter(filter)}
-                className={`px-3 py-1 rounded-control capitalize transition-colors font-medium ${
-                  docFilter === filter
-                    ? "bg-surface text-brandText-primary shadow-xs border border-brandBorder"
-                    : "text-brandText-muted hover:text-brandText-primary border border-transparent"
-                }`}
+                aria-pressed={docFilter === filter.id}
+                onClick={() => setDocFilter(filter.id)}
+                className={cn(
+                  "px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap",
+                  docFilter === filter.id
+                    ? "bg-surface text-brandText-primary shadow-subtle"
+                    : "text-brandText-secondary hover:text-brandText-primary"
+                )}
               >
-                {filter === "all" ? "All" : filter.replace("_", " ")}
+                {filter.label}
               </button>
             ))}
           </div>
         </div>
 
-        {/* Clean Responsive Table */}
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-xs">
-            <thead>
-              <tr className="border-b border-brandBorder text-brandText-muted font-medium">
-                <th className="py-2.5 px-3">Document name</th>
-                <th className="py-2.5 px-3">Type</th>
-                <th className="py-2.5 px-3">Pages</th>
-                <th className="py-2.5 px-3">Chunks</th>
-                <th className="py-2.5 px-3">Status</th>
-                <th className="py-2.5 px-3 text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-brandBorder">
-              {filteredDocs.map((doc) => (
-                <tr key={doc.id} className="hover:bg-surface-subtle/50 transition-colors">
-                  <td className="py-3 px-3 font-medium text-brandText-primary">
-                    <div className="flex items-center gap-2">
-                      <FileText className="h-4 w-4 text-accent shrink-0" />
-                      <span className="truncate max-w-xs sm:max-w-md" title={doc.filename}>
-                        {doc.filename}
-                      </span>
+        {filteredDocs.length === 0 ? (
+          <div className="p-6">
+            <EmptyState
+              icon={FileText}
+              title={documents.length === 0 ? "No course materials yet" : "No documents match this filter"}
+              description={
+                documents.length === 0
+                  ? "Upload a syllabus, lecture notes, or past paper to build your topic map and evidence-backed diagnostics."
+                  : "Try selecting All to view every document in this workspace."
+              }
+              action={
+                documents.length === 0 ? (
+                  <Button variant="primary" size="sm" onClick={() => setShowUploadArea(true)}>
+                    Upload material
+                  </Button>
+                ) : (
+                  <Button variant="secondary" size="sm" onClick={() => setDocFilter("all")}>
+                    Show all documents
+                  </Button>
+                )
+              }
+            />
+          </div>
+        ) : (
+          <>
+            {/* Desktop Table */}
+            <div className="hidden sm:block overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-brandBorder bg-surface-subtle/50 text-brandText-muted font-medium">
+                    <th className="py-2.5 px-5">Document</th>
+                    <th className="py-2.5 px-3">Type</th>
+                    <th className="py-2.5 px-3 text-right">Pages</th>
+                    <th className="py-2.5 px-3 text-right">Chunks</th>
+                    <th className="py-2.5 px-3">Status</th>
+                    <th className="py-2.5 px-5 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-brandBorder">
+                  {filteredDocs.map((doc) => {
+                    const confirmingDelete = confirmDeleteId === doc.id;
+                    return (
+                      <tr key={doc.id} className="hover:bg-surface-subtle/40 transition-colors">
+                        <td className="py-3 px-5 font-medium text-brandText-primary">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <FileText className="h-4 w-4 text-brandText-muted shrink-0" strokeWidth={1.6} />
+                            <span className="truncate max-w-xs lg:max-w-md" title={doc.filename}>
+                              {doc.filename.replace(/_/g, " ")}
+                            </span>
+                          </div>
+                        </td>
+                        <td className="py-3 px-3 text-brandText-secondary whitespace-nowrap">
+                          {doc.doc_type === "past_paper"
+                            ? "Past paper"
+                            : doc.doc_type === "syllabus"
+                            ? "Syllabus"
+                            : "Notes"}
+                        </td>
+                        <td className="py-3 px-3 text-right text-brandText-secondary tabular-nums">
+                          {doc.page_count ?? "—"}
+                        </td>
+                        <td className="py-3 px-3 text-right text-brandText-secondary tabular-nums">
+                          {doc.chunk_count ?? "—"}
+                        </td>
+                        <td className="py-3 px-3">
+                          {doc.status === "indexed" ? (
+                            <StatusBadge variant="success" label="Indexed" />
+                          ) : doc.status === "needs_ocr" ? (
+                            <StatusBadge variant="warm" label="Needs OCR" />
+                          ) : doc.status === "failed" ? (
+                            <StatusBadge variant="danger" label="Failed" />
+                          ) : (
+                            <StatusBadge variant="neutral" label="Processing" />
+                          )}
+                        </td>
+                        <td className="py-3 px-5 text-right">
+                          <div className="inline-flex items-center gap-1.5">
+                            {doc.doc_type === "syllabus" && doc.status === "indexed" && (
+                              <Button
+                                type="button"
+                                variant="secondary"
+                                size="sm"
+                                onClick={() => handleExtractTopics(doc.id)}
+                                disabled={isExtractingTopics}
+                              >
+                                {isExtractingTopics ? "Extracting..." : "Extract topics"}
+                              </Button>
+                            )}
+                            {doc.doc_type === "past_paper" && doc.status === "indexed" && (
+                              <Button
+                                type="button"
+                                variant="secondary"
+                                size="sm"
+                                onClick={() => handleMapPastPaper(doc)}
+                                disabled={isMappingPapers}
+                              >
+                                {isMappingPapers ? "Mapping..." : "Analyze weights"}
+                              </Button>
+                            )}
+                            {doc.status === "needs_ocr" && (
+                              <Button
+                                type="button"
+                                variant="secondary"
+                                size="sm"
+                                onClick={() => {
+                                  setOcrTargetDoc({ id: doc.id, filename: doc.filename });
+                                  setOcrModalOpen(true);
+                                }}
+                              >
+                                Resolve OCR
+                              </Button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => handleReindexDoc(doc.id)}
+                              title="Re-index document"
+                              aria-label={`Re-index ${doc.filename}`}
+                              className="h-8 w-8 flex items-center justify-center rounded-control text-brandText-secondary hover:bg-surface-subtle hover:text-brandText-primary"
+                            >
+                              <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.6} />
+                            </button>
+
+                            {confirmingDelete ? (
+                              <div className="inline-flex items-center gap-1 pl-1">
+                                <Button
+                                  type="button"
+                                  variant="destructive"
+                                  size="sm"
+                                  onClick={() => handleDeleteDoc(doc.id)}
+                                >
+                                  Delete
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="quiet"
+                                  size="sm"
+                                  onClick={() => setConfirmDeleteId(null)}
+                                >
+                                  Cancel
+                                </Button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(doc.id)}
+                                title="Remove document"
+                                aria-label={`Remove ${doc.filename}`}
+                                className="h-8 w-8 flex items-center justify-center rounded-control text-brandText-secondary hover:bg-status-dangerSoft hover:text-status-danger"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" strokeWidth={1.6} />
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Mobile Stacked Document List */}
+            <ul className="sm:hidden divide-y divide-brandBorder">
+              {filteredDocs.map((doc) => {
+                const confirmingDelete = confirmDeleteId === doc.id;
+                return (
+                  <li key={doc.id} className="p-4 space-y-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <p
+                          className="text-sm font-medium text-brandText-primary leading-snug"
+                          title={doc.filename}
+                        >
+                          {doc.filename.replace(/_/g, " ")}
+                        </p>
+                        <p className="text-xs text-brandText-muted mt-0.5 tabular-nums">
+                          {doc.doc_type === "past_paper"
+                            ? "Past paper"
+                            : doc.doc_type === "syllabus"
+                            ? "Syllabus"
+                            : "Notes"}{" "}
+                          · {doc.page_count ?? "—"} pages · {doc.chunk_count ?? "—"} chunks
+                        </p>
+                      </div>
+                      {doc.status === "indexed" ? (
+                        <StatusBadge variant="success" label="Indexed" />
+                      ) : doc.status === "needs_ocr" ? (
+                        <StatusBadge variant="warm" label="Needs OCR" />
+                      ) : (
+                        <StatusBadge variant="neutral" label={doc.status} />
+                      )}
                     </div>
-                  </td>
-                  <td className="py-3 px-3">
-                    <span className="capitalize px-2 py-0.5 rounded-full text-[11px] bg-surface-subtle border border-brandBorder text-brandText-secondary font-mono">
-                      {doc.doc_type.replace("_", " ")}
-                    </span>
-                  </td>
-                  <td className="py-3 px-3 font-mono text-brandText-secondary">
-                    {doc.page_count ?? "—"}
-                  </td>
-                  <td className="py-3 px-3 font-mono text-brandText-secondary">
-                    {doc.chunk_count ?? "—"}
-                  </td>
-                  <td className="py-3 px-3">
-                    {doc.status === "indexed" ? (
-                      <StatusBadge variant="info" label="Indexed" />
-                    ) : doc.status === "needs_ocr" ? (
-                      <StatusBadge variant="warm" label="Needs OCR" />
-                    ) : (
-                      <StatusBadge variant="neutral" label="Processing" />
-                    )}
-                  </td>
-                  <td className="py-3 px-3 text-right">
-                    <div className="inline-flex items-center gap-1.5">
+
+                    <div className="flex flex-wrap items-center gap-2">
                       {doc.doc_type === "syllabus" && doc.status === "indexed" && (
                         <Button
                           variant="secondary"
                           size="sm"
-                          onClick={() => handleExtractTopics(doc.id)}
                           disabled={isExtractingTopics}
-                          className="text-xs text-accent"
-                          title="Extract syllabus topics"
+                          onClick={() => handleExtractTopics(doc.id)}
                         >
-                          <Layers className="h-3.5 w-3.5" />
-                          <span>{isExtractingTopics ? "Extracting..." : "Extract topics"}</span>
+                          {isExtractingTopics ? "Extracting..." : "Extract topics"}
                         </Button>
                       )}
                       {doc.doc_type === "past_paper" && doc.status === "indexed" && (
                         <Button
                           variant="secondary"
                           size="sm"
-                          onClick={() => handleMapPastPaper(doc)}
                           disabled={isMappingPapers}
-                          className="text-xs text-accent"
-                          title="Map exam questions & compute weights"
+                          onClick={() => handleMapPastPaper(doc)}
                         >
-                          <BookOpen className="h-3.5 w-3.5" />
-                          <span>{isMappingPapers ? "Mapping..." : "Analyze weights"}</span>
+                          {isMappingPapers ? "Mapping..." : "Analyze weights"}
                         </Button>
                       )}
                       {doc.status === "needs_ocr" && (
@@ -904,80 +1103,57 @@ export default function MaterialsPage() {
                             setOcrTargetDoc({ id: doc.id, filename: doc.filename });
                             setOcrModalOpen(true);
                           }}
-                          className="text-xs text-[#85553F]"
-                          title="Resolve OCR"
                         >
-                          <FileText className="h-3.5 w-3.5" />
-                          <span>Resolve OCR</span>
+                          Resolve OCR
                         </Button>
                       )}
-                      <Button
-                        variant="quiet"
-                        size="sm"
-                        onClick={() => handleReindexDoc(doc.id)}
-                        title="Re-index document"
-                        aria-label="Re-index document"
-                      >
-                        <RefreshCw className="h-3.5 w-3.5" />
+                      <Button variant="quiet" size="sm" onClick={() => handleReindexDoc(doc.id)}>
+                        Re-index
                       </Button>
-                      <Button
-                        variant="quiet"
-                        size="sm"
-                        onClick={() => handleDeleteDoc(doc.id)}
-                        className="hover:text-status-danger"
-                        title="Delete document"
-                        aria-label="Delete document"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </Button>
+                      {confirmingDelete ? (
+                        <>
+                          <Button variant="destructive" size="sm" onClick={() => handleDeleteDoc(doc.id)}>
+                            Confirm delete
+                          </Button>
+                          <Button variant="quiet" size="sm" onClick={() => setConfirmDeleteId(null)}>
+                            Cancel
+                          </Button>
+                        </>
+                      ) : (
+                        <Button
+                          variant="quiet"
+                          size="sm"
+                          className="text-status-danger"
+                          onClick={() => setConfirmDeleteId(doc.id)}
+                        >
+                          Remove
+                        </Button>
+                      )}
                     </div>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+                  </li>
+                );
+              })}
+            </ul>
+          </>
+        )}
       </Card>
 
-      {/* Action Notification Banner */}
-      {actionSuccess && (
-        <div className="p-3.5 rounded-card bg-[#F4F8F6] border border-[#CDE5DB] text-status-success text-xs flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 shrink-0" />
-            <span>{actionSuccess}</span>
-          </div>
-          <div className="flex items-center gap-3 shrink-0">
-            {mappedQuestionsReview.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setShowReviewPanel((p) => !p)}
-                className="underline font-medium hover:opacity-80"
-              >
-                {showReviewPanel ? "Hide review" : `Review mappings (${mappedQuestionsReview.length})`}
-              </button>
-            )}
-            <button type="button" onClick={() => setActionSuccess(null)} className="text-xs hover:opacity-75">
-              ✕
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Past-Paper Low-Confidence Mapping Verification Panel */}
+      {/* Past-Paper Low-Confidence Review Panel */}
       {showReviewPanel && mappedQuestionsReview.length > 0 && (
-        <Card className="space-y-4 border-accent/30">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-brandBorder">
+        <Card className="space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-brandBorder">
             <div>
-              <h3 className="text-sm font-semibold text-brandText-primary flex items-center gap-2">
-                <AlertTriangle className="h-4 w-4 text-[#C27803]" />
-                <span>Review Past-Paper Topic Mappings</span>
+              <h3 className="text-base font-medium text-brandText-primary flex items-center gap-2">
+                <AlertTriangle className="h-4 w-4 text-status-warning" strokeWidth={1.6} />
+                <span>Review past-paper topic mappings</span>
               </h3>
               <p className="text-xs text-brandText-secondary mt-0.5">
-                Questions below 60% confidence are flagged for manual verification. Reassign topics and recalculate exam weights.
+                Questions below 60% mapping confidence are flagged. Adjust any topic and apply to recalculate exam weights.
               </p>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 shrink-0">
               <Button
+                type="button"
                 variant="primary"
                 size="sm"
                 onClick={() => {
@@ -1000,11 +1176,11 @@ export default function MaterialsPage() {
                       : t;
                   });
                   setWorkspaceTopics(updated);
-                  setActionSuccess("Recalculated exam weights from verified past-paper mappings!");
+                  setActionSuccess("Exam weights updated from reviewed past-paper mappings.");
                   setShowReviewPanel(false);
                 }}
               >
-                <span>Apply & recalculate weights</span>
+                Apply weights
               </Button>
               <Button variant="quiet" size="sm" onClick={() => setShowReviewPanel(false)}>
                 Close
@@ -1016,30 +1192,30 @@ export default function MaterialsPage() {
             {mappedQuestionsReview.map((q, qIdx) => (
               <div
                 key={`${q.questionNumber}-${qIdx}`}
-                className={`rounded-control border p-3 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                className={cn(
+                  "rounded-control border p-3 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3",
                   q.needsReview
-                    ? "border-[#E8CFC4] bg-[#FEF9F2]"
-                    : "border-brandBorder bg-surface-subtle"
-                }`}
+                    ? "border-[#E5D7B7] bg-status-warningSoft/50"
+                    : "border-brandBorder bg-surface-subtle/50"
+                )}
               >
                 <div className="space-y-1 flex-1 min-w-0">
-                  <div className="flex items-center gap-2 font-mono text-[11px]">
-                    <span className="font-semibold text-brandText-primary">Q{q.questionNumber}</span>
-                    <span className="text-brandText-muted">• {q.marks} marks</span>
-                    <span
-                      className={`px-1.5 py-0.5 rounded text-[10px] ${
-                        q.needsReview
-                          ? "bg-[#FEF5E7] text-[#C27803] font-semibold"
-                          : "bg-accent-soft text-accent"
-                      }`}
-                    >
-                      {Math.round((q.mappingConfidence || 0) * 100)}% confidence{q.needsReview ? " • Needs review" : ""}
+                  <div className="flex flex-wrap items-center gap-2 tabular-nums">
+                    <span className="font-medium text-brandText-primary">Q{q.questionNumber}</span>
+                    <span className="text-brandText-muted">{q.marks} marks</span>
+                    <span className="text-brandText-secondary">
+                      {Math.round((q.mappingConfidence || 0) * 100)}% confidence
+                      {q.needsReview ? " · Needs review" : ""}
                     </span>
                   </div>
                   <p className="text-brandText-secondary line-clamp-2">{q.questionText}</p>
                 </div>
 
+                <label className="sr-only" htmlFor={`map-q-${qIdx}`}>
+                  Assign topic for question {q.questionNumber}
+                </label>
                 <select
+                  id={`map-q-${qIdx}`}
                   value={q.mappedTopicId || ""}
                   onChange={(e) => {
                     const nextTopicId = e.target.value;
@@ -1051,8 +1227,7 @@ export default function MaterialsPage() {
                       )
                     );
                   }}
-                  className="rounded-control border border-brandBorder bg-surface px-2.5 py-1.5 text-xs text-brandText-primary focus:border-accent focus:outline-none sm:w-56 shrink-0"
-                  aria-label={`Assign topic for question ${q.questionNumber}`}
+                  className="h-8 rounded-control border border-brandBorder bg-surface px-2.5 text-xs text-brandText-primary focus:border-accent focus:outline-none sm:w-56 shrink-0"
                 >
                   {topics.map((t) => (
                     <option key={t.id} value={t.id}>
@@ -1066,391 +1241,322 @@ export default function MaterialsPage() {
         </Card>
       )}
 
-      {/* =========================================================================
-          CURRICULUM TOPIC HIERARCHY & DEPENDENCY MAP
-          ========================================================================= */}
-      <div className="space-y-4">
-        {topics.length === 0 && documents.some((d) => d.doc_type === "syllabus" && d.status === "indexed") && (
-          <div className="p-4 rounded-card border border-accent/30 bg-accent-soft/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div>
-              <p className="text-xs font-semibold text-brandText-primary">
-                Syllabus indexed and ready for topic extraction
-              </p>
-              <p className="text-xs text-brandText-secondary mt-0.5">
-                Extract curriculum units, topics, and prerequisite relationships to unlock your Diagnostic Lab and Study Plan.
-              </p>
-            </div>
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={isExtractingTopics}
-              onClick={() => {
-                const syllabusDoc = documents.find((d) => d.doc_type === "syllabus" && d.status === "indexed");
-                handleExtractTopics(syllabusDoc?.id);
-              }}
-              className="shrink-0"
+      {/* Topics & 3D Prerequisite Map Section */}
+      <section id="dependency-map" className="space-y-4">
+        {topics.length === 0 &&
+          documents.some((d) => d.doc_type === "syllabus" && d.status === "indexed") && (
+            <InlineNotice
+              variant="info"
+              title="Syllabus ready for topic extraction"
+              action={
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={isExtractingTopics}
+                  onClick={() => {
+                    const syllabusDoc = documents.find(
+                      (d) => d.doc_type === "syllabus" && d.status === "indexed"
+                    );
+                    handleExtractTopics(syllabusDoc?.id);
+                  }}
+                >
+                  {isExtractingTopics ? "Extracting..." : "Extract topics"}
+                </Button>
+              }
             >
-              <Sparkles className="h-3.5 w-3.5" />
-              <span>{isExtractingTopics ? "Extracting topics..." : "Extract curriculum topics"}</span>
-            </Button>
-          </div>
-        )}
+              Extract curriculum units and prerequisite links to unlock your dependency map and diagnostic lab.
+            </InlineNotice>
+          )}
 
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2 bg-surface-subtle p-1 rounded-control border border-brandBorder">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div
+            role="tablist"
+            aria-label="Curriculum view mode"
+            className="inline-flex items-center p-1 rounded-control bg-surface-subtle border border-brandBorder"
+          >
             <button
+              role="tab"
               type="button"
+              aria-selected={activeTab === "dag"}
               onClick={() => setActiveTab("dag")}
-              className={`flex items-center gap-2 px-3 py-1.5 rounded-control text-xs font-medium transition-colors ${
+              className={cn(
+                "h-8 px-3 rounded inline-flex items-center gap-1.5 text-xs font-medium transition-colors",
                 activeTab === "dag"
-                  ? "bg-surface text-brandText-primary shadow-xs border border-brandBorder"
-                  : "text-brandText-muted hover:text-brandText-primary"
-              }`}
+                  ? "bg-surface text-brandText-primary shadow-subtle"
+                  : "text-brandText-secondary hover:text-brandText-primary"
+              )}
             >
-              <GitBranch className="h-3.5 w-3.5 text-accent" />
+              <GitBranch className="h-3.5 w-3.5 text-accent" strokeWidth={1.6} />
               <span>Dependency map</span>
             </button>
             <button
+              role="tab"
               type="button"
+              aria-selected={activeTab === "outline"}
               onClick={() => setActiveTab("outline")}
-              className={`flex items-center gap-2 px-3 py-1.5 rounded-control text-xs font-medium transition-colors ${
+              className={cn(
+                "h-8 px-3 rounded inline-flex items-center gap-1.5 text-xs font-medium transition-colors",
                 activeTab === "outline"
-                  ? "bg-surface text-brandText-primary shadow-xs border border-brandBorder"
-                  : "text-brandText-muted hover:text-brandText-primary"
-              }`}
+                  ? "bg-surface text-brandText-primary shadow-subtle"
+                  : "text-brandText-secondary hover:text-brandText-primary"
+              )}
             >
-              <Layers className="h-3.5 w-3.5 text-accent" />
+              <Layers className="h-3.5 w-3.5 text-accent" strokeWidth={1.6} />
               <span>Curriculum outline</span>
             </button>
           </div>
+          <p className="text-xs text-brandText-muted tabular-nums">
+            {topics.length} topic{topics.length === 1 ? "" : "s"} · {prerequisites.length} prerequisite link{prerequisites.length === 1 ? "" : "s"}
+          </p>
         </div>
 
-        {/* View 1: Dependency map */}
+        {/* View 1: Interactive 3D Spatial Dependency Map */}
         {activeTab === "dag" && (
           <PrerequisiteGraph
             topics={topics}
-            prerequisites={isDemo ? DEMO_PREREQUISITES : (prerequisites || [])}
+            prerequisites={prerequisites}
             onAddPrerequisite={async (topicId, prereqTopicId) => {
               const res = await fetch("/api/topics/prerequisites", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
-                  workspaceId: workspace?.id || "10000000-0000-0000-0000-000000000001",
+                  workspaceId: workspace.id,
                   topicId,
                   prerequisiteTopicId: prereqTopicId,
+                  existingEdges: prerequisites.map((p) => ({
+                    topic_id: p.topic_id,
+                    prerequisite_topic_id: p.prerequisite_topic_id,
+                  })),
                 }),
               });
-              const data = await res.json();
-              if (res.ok && data.prerequisite) {
-                const current = isDemo ? DEMO_PREREQUISITES : (prerequisites || []);
-                setWorkspacePrerequisites([...current, data.prerequisite]);
-                setActionSuccess("Prerequisite dependency linked.");
+              const data = await readJsonResponse(res);
+              if (!res.ok || !data.prerequisite) {
+                throw new Error(data.error || "Could not add prerequisite link.");
               }
+              setWorkspacePrerequisites([...prerequisites, data.prerequisite]);
+              setActionSuccess("Prerequisite link added.");
             }}
             onRemovePrerequisite={async (prereqId) => {
-              const wsId = workspace?.id || "10000000-0000-0000-0000-000000000001";
-              await fetch(`/api/topics/prerequisites?id=${encodeURIComponent(prereqId)}&workspaceId=${encodeURIComponent(wsId)}`, {
-                method: "DELETE",
-              }).catch(() => undefined);
-              const current = isDemo ? DEMO_PREREQUISITES : (prerequisites || []);
-              setWorkspacePrerequisites(current.filter((p) => p.id !== prereqId));
-              setActionSuccess("Prerequisite dependency removed.");
+              const res = await fetch(
+                `/api/topics/prerequisites?id=${encodeURIComponent(prereqId)}&workspaceId=${encodeURIComponent(workspace.id)}`,
+                { method: "DELETE" }
+              );
+              const data = await readJsonResponse(res);
+              if (!res.ok) {
+                throw new Error(data.error || "Could not remove prerequisite link.");
+              }
+              setWorkspacePrerequisites(prerequisites.filter((p) => p.id !== prereqId));
+              setActionSuccess("Prerequisite link removed.");
             }}
           />
         )}
 
-        {/* View 2: Curriculum outline */}
+        {/* View 2: Accessible Hierarchical Outline */}
         {activeTab === "outline" && (
-          <Card className="space-y-6">
+          <Card className="space-y-5">
             <div className="pb-3 border-b border-brandBorder">
-              <h3 className="text-base font-semibold text-brandText-primary flex items-center gap-2">
-                <Layers className="h-4 w-4 text-accent" />
-                <span>Extracted Curriculum Units & Topics</span>
+              <h3 className="text-base font-medium text-brandText-primary">
+                Curriculum outline
               </h3>
               <p className="text-xs text-brandText-secondary mt-0.5">
-                Structured hierarchy extracted from verified syllabus materials.
+                Keyboard-friendly hierarchical view of every unit, topic, mastery estimate, and prerequisite.
               </p>
             </div>
 
-            <div className="p-3.5 rounded-control bg-accent-soft/30 border border-accent/20 flex flex-col sm:flex-row sm:items-start justify-between gap-2.5 text-xs">
-              <div className="space-y-1">
-                <span className="font-semibold text-brandText-primary block">
-                  Curriculum Weights & Bayesian Mastery Priors
-                </span>
-                <p className="text-brandText-secondary text-[11px] leading-relaxed">
-                  • <strong>Curriculum Baseline Weight:</strong> Topics receive an initial balanced baseline weight across all extracted topics. Upload past exam papers and click &quot;Analyze weights&quot; to calculate empirical weights from actual historical exam questions and marks.
-                  <br />
-                  • <strong>Mastery Prior (45%):</strong> Newly extracted topics begin with a 45% Bayesian Knowledge Tracing prior until calibrated in the Diagnostic Lab.
-                </p>
-              </div>
-            </div>
-
-            <div className="space-y-4">
-              {loadingTree ? (
-                <div className="py-10 text-center text-xs text-brandText-muted font-mono">
-                  Loading curriculum tree hierarchy...
-                </div>
-              ) : topics.length === 0 ? (
-                <div className="py-10 text-center space-y-3">
-                  <div className="h-10 w-10 rounded-full bg-accent-soft text-accent flex items-center justify-center mx-auto">
-                    <Layers className="h-5 w-5" />
-                  </div>
-                  <h4 className="text-sm font-semibold text-brandText-primary">No curriculum topics extracted yet</h4>
-                  <p className="text-xs text-brandText-secondary max-w-sm mx-auto">
-                    Upload your course syllabus in the upload area above and click &quot;Extract topics&quot; to build your topic tree.
-                  </p>
-                </div>
-              ) : topicTree && topicTree.length > 0 ? (
-                topicTree.map((rootNode: any, rIdx: number) => {
-                  const hasChildren = rootNode.children && rootNode.children.length > 0;
-                  const childNodes = hasChildren ? rootNode.children : [rootNode];
-                  const totalTreeWeight = childNodes.reduce((sum: number, t: any) => sum + (t.exam_weight || 0), 0);
-                  return (
-                    <div
-                      key={rootNode.id || rIdx}
-                      className="rounded-card border border-brandBorder bg-surface-subtle p-4 space-y-3"
-                    >
-                      <div className="flex items-center justify-between pb-2 border-b border-brandBorder">
-                        <div>
-                          <span className="text-xs font-semibold text-brandText-primary">
-                            {hasChildren ? rootNode.title : `Module: ${rootNode.unit_module || rootNode.title}`}
-                          </span>
-                          {rootNode.description && (
-                            <p className="text-[11px] text-brandText-secondary mt-0.5">
-                              {rootNode.description}
-                            </p>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-2 text-xs text-brandText-muted font-mono">
-                          <span>
-                            {childNodes.length} {childNodes.length === 1 ? "topic" : "topics"}
-                          </span>
-                          {totalTreeWeight > 0 && (
-                            <>
-                              <span>•</span>
-                              <span className="text-accent font-medium">{Math.round(totalTreeWeight * 100)}% weight</span>
-                            </>
-                          )}
-                        </div>
-                      </div>
-
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                        {childNodes.map((topic: any) => (
-                          <div
-                            key={topic.id}
-                            className="rounded-control border border-brandBorder bg-surface p-3 flex items-center justify-between text-xs"
-                          >
-                            <div className="min-w-0 flex-1 pr-3">
-                              <span className="font-medium text-brandText-primary block truncate">
-                                {topic.title}
-                              </span>
-                              <div className="flex items-center gap-2 mt-0.5 text-[11px] text-brandText-muted font-mono">
-                                <span>
-                                  Exam weight:{" "}
-                                  {topic.exam_frequency && topic.exam_frequency > 0
-                                    ? `${Math.round((topic.exam_weight || 0) * 100)}% (${topic.exam_frequency} Qs${topic.exam_total_marks ? `, ${topic.exam_total_marks} marks` : ""})`
-                                    : topic.exam_weight && topic.exam_weight > 0
-                                    ? `${Math.round(topic.exam_weight * 100)}% (Baseline)`
-                                    : "Unweighted"}
-                                </span>
-                                <span>•</span>
-                                <span>{topic.total_attempts || 0} attempts</span>
-                              </div>
-                              {topic.prerequisites && topic.prerequisites.length > 0 && (
-                                <div className="flex flex-wrap gap-1 mt-1.5">
-                                  {topic.prerequisites.map((p: any, pIdx: number) => (
-                                    <span
-                                      key={pIdx}
-                                      className="rounded bg-surface-subtle border border-brandBorder px-1.5 py-0.5 text-[9px] text-brandText-secondary font-mono"
-                                    >
-                                      requires: {p.prerequisiteTitle || "prerequisite"}
-                                    </span>
-                                  ))}
-                                </div>
-                              )}
-                            </div>
-
-                            <span
-                              className={`rounded px-2 py-0.5 text-[10px] font-mono font-medium shrink-0 ${
-                                (topic.total_attempts || 0) === 0
-                                  ? "bg-surface-subtle text-brandText-secondary border border-brandBorder"
-                                  : topic.classification === "strong"
-                                  ? "bg-accent-soft text-accent"
-                                  : topic.classification === "medium"
-                                  ? "bg-[#FEF5E7] text-[#C27803]"
-                                  : "bg-[#FDF0EE] text-[#B84A39]"
-                              }`}
-                              title={
-                                (topic.total_attempts || 0) === 0
-                                  ? "Untested initial 45% Bayesian prior"
-                                  : `Mastery calibrated across ${topic.total_attempts} attempts`
-                              }
-                            >
-                              {(topic.total_attempts || 0) === 0 ? "45% (Prior)" : `${Math.round(topic.current_mastery ?? 45)}%`}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
+            {loadingTree ? (
+              <p className="py-8 text-center text-xs text-brandText-muted">
+                Loading curriculum outline...
+              </p>
+            ) : topics.length === 0 ? (
+              <EmptyState
+                icon={BookOpen}
+                title="No curriculum topics extracted yet"
+                description="Upload a course syllabus above and extract topics to populate this outline."
+              />
+            ) : (
+              <div className="space-y-4">
+                {(topicTree && topicTree.length > 0
+                  ? topicTree.map((rootNode: any, idx: number) => ({
+                      key: rootNode.id || String(idx),
+                      title:
+                        rootNode.children && rootNode.children.length > 0
+                          ? rootNode.title
+                          : rootNode.unit_module || rootNode.title,
+                      children:
+                        rootNode.children && rootNode.children.length > 0
+                          ? rootNode.children
+                          : [rootNode],
+                    }))
+                  : Array.from(unitsMap.entries()).map(([unitName, unitTopics]) => ({
+                      key: unitName,
+                      title: unitName,
+                      children: unitTopics,
+                    }))
+                ).map((group) => {
+                  const totalWeight = group.children.reduce(
+                    (sum: number, t: any) => sum + (t.exam_weight || 0),
+                    0
                   );
-                })
-              ) : (
-                Array.from(unitsMap.entries()).map(([unitName, unitTopics], uIdx) => {
-                  const totalUnitWeight = unitTopics.reduce((sum, t) => sum + (t.exam_weight || 0), 0);
                   return (
                     <div
-                      key={unitName}
-                      className="rounded-card border border-brandBorder bg-surface-subtle p-4 space-y-3"
+                      key={group.key}
+                      className="rounded-card border border-brandBorder bg-surface-subtle/40 overflow-hidden"
                     >
-                      <div className="flex items-center justify-between pb-2 border-b border-brandBorder">
-                        <span className="text-xs font-semibold text-brandText-primary">
-                          Unit {uIdx + 1}: {unitName}
+                      <div className="px-4 py-2.5 border-b border-brandBorder bg-surface-subtle flex items-center justify-between gap-2 text-xs">
+                        <span className="font-medium text-brandText-primary">{group.title}</span>
+                        <span className="text-brandText-muted tabular-nums shrink-0">
+                          {group.children.length} topic{group.children.length === 1 ? "" : "s"}
+                          {totalWeight > 0 ? ` · ${Math.round(totalWeight * 100)}% weight` : ""}
                         </span>
-                        <div className="flex items-center gap-2 text-xs text-brandText-muted font-mono">
-                          <span>
-                            {unitTopics.length} {unitTopics.length === 1 ? "topic" : "topics"}
-                          </span>
-                          {totalUnitWeight > 0 && (
-                            <>
-                              <span>•</span>
-                              <span className="text-accent font-medium">{Math.round(totalUnitWeight * 100)}% weight</span>
-                            </>
-                          )}
-                        </div>
                       </div>
 
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                        {unitTopics.map((topic) => (
-                          <div
-                            key={topic.id}
-                            className="rounded-control border border-brandBorder bg-surface p-3 flex items-center justify-between text-xs"
-                          >
-                            <div className="min-w-0 flex-1 pr-3">
-                              <span className="font-medium text-brandText-primary block truncate">{topic.title}</span>
-                              <div className="flex items-center gap-2 mt-0.5 text-[11px] text-brandText-muted font-mono">
-                                <span>
-                                  Exam weight:{" "}
-                                  {topic.exam_frequency && topic.exam_frequency > 0
-                                    ? `${Math.round((topic.exam_weight || 0) * 100)}% (${topic.exam_frequency} Qs${topic.exam_total_marks ? `, ${topic.exam_total_marks} marks` : ""})`
-                                    : topic.exam_weight && topic.exam_weight > 0
-                                    ? `${Math.round(topic.exam_weight * 100)}% (Baseline)`
-                                    : "Unweighted"}
-                                </span>
-                                <span>•</span>
-                                <span>{topic.total_attempts || 0} attempts</span>
-                              </div>
-                            </div>
+                      <ul className="divide-y divide-brandBorder bg-surface">
+                        {group.children.map((topic: any) => {
+                          const attempts = topic.total_attempts || 0;
+                          const mastery = Math.round(topic.current_mastery ?? 0);
+                          const status =
+                            attempts === 0
+                              ? { label: "Not assessed", cls: "text-brandText-muted" }
+                              : topic.classification === "strong"
+                              ? { label: `Strong · ${mastery}%`, cls: "text-status-success" }
+                              : topic.classification === "medium"
+                              ? { label: `Developing · ${mastery}%`, cls: "text-status-warning" }
+                              : { label: `Needs work · ${mastery}%`, cls: "text-status-danger" };
 
-                            <span
-                              className={`rounded px-2 py-0.5 text-[10px] font-mono font-medium shrink-0 ${
-                                (topic.total_attempts || 0) === 0
-                                  ? "bg-surface-subtle text-brandText-secondary border border-brandBorder"
-                                  : topic.classification === "strong"
-                                  ? "bg-accent-soft text-accent"
-                                  : topic.classification === "medium"
-                                  ? "bg-[#FEF5E7] text-[#C27803]"
-                                  : "bg-[#FDF0EE] text-[#B84A39]"
-                              }`}
-                              title={
-                                (topic.total_attempts || 0) === 0
-                                  ? "Untested initial 45% Bayesian prior"
-                                  : `Mastery calibrated across ${topic.total_attempts} attempts`
-                              }
+                          return (
+                            <li
+                              key={topic.id}
+                              className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
                             >
-                              {(topic.total_attempts || 0) === 0 ? "45% (Prior)" : `${Math.round(topic.current_mastery ?? 45)}%`}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
+                              <div className="space-y-1 min-w-0">
+                                <p className="text-sm font-medium text-brandText-primary">
+                                  {topic.title}
+                                </p>
+                                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-brandText-muted tabular-nums">
+                                  <span className={cn("font-medium", status.cls)}>
+                                    {status.label}
+                                  </span>
+                                  <span>{attempts} attempt{attempts === 1 ? "" : "s"}</span>
+                                  {topic.exam_weight > 0 && (
+                                    <span>Weight {Math.round(topic.exam_weight * 100)}%</span>
+                                  )}
+                                  {topic.prerequisites && topic.prerequisites.length > 0 && (
+                                    <span>
+                                      Requires:{" "}
+                                      {topic.prerequisites
+                                        .map((p: any) => p.prerequisiteTitle)
+                                        .filter(Boolean)
+                                        .join(", ")}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+
+                              <Link
+                                href={`/diagnostic?mode=retest&topicId=${encodeURIComponent(topic.id)}`}
+                                className="inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline shrink-0"
+                              >
+                                <span>Practice</span>
+                                <ArrowRight className="h-3 w-3" strokeWidth={1.6} />
+                              </Link>
+                            </li>
+                          );
+                        })}
+                      </ul>
                     </div>
                   );
-                })
-              )}
-            </div>
+                })}
+              </div>
+            )}
           </Card>
         )}
-      </div>
+      </section>
 
       {/* OCR Resolution Modal */}
       {ocrModalOpen && ocrTargetDoc && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-xs p-4">
-          <div className="w-full max-w-lg rounded-card border border-brandBorder bg-surface p-6 shadow-xl space-y-4">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-brandText-primary/30 backdrop-blur-[1px] p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="ocr-modal-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setOcrModalOpen(false);
+              setOcrTargetDoc(null);
+            }
+          }}
+        >
+          <div className="w-full max-w-lg rounded-panel border border-brandBorder bg-surface p-6 shadow-dialog space-y-4">
             <div className="flex items-center justify-between border-b border-brandBorder pb-3">
-              <div className="flex items-center gap-2">
-                <FileText className="h-4 w-4 text-accent" />
-                <h3 className="text-sm font-semibold text-brandText-primary">
-                  Resolve Scanned Document OCR
-                </h3>
-              </div>
+              <h2 id="ocr-modal-title" className="text-base font-medium text-brandText-primary">
+                Add OCR text for scanned document
+              </h2>
               <button
                 type="button"
                 onClick={() => {
                   setOcrModalOpen(false);
                   setOcrTargetDoc(null);
                 }}
-                className="rounded-control p-1 text-brandText-muted hover:text-brandText-primary transition"
                 aria-label="Close OCR modal"
+                className="h-8 w-8 flex items-center justify-center rounded-control text-brandText-muted hover:text-brandText-primary hover:bg-surface-subtle"
               >
-                <X className="h-4 w-4" />
+                <X className="h-4 w-4" strokeWidth={1.6} />
               </button>
             </div>
 
-            <div className="space-y-3 text-left">
-              <p className="text-xs text-brandText-secondary leading-relaxed">
-                Paste the extracted or transcribed text for <strong>{ocrTargetDoc.filename}</strong> below.
-                GapLens AI will automatically chunk and embed the text into your course knowledge base.
-              </p>
+            <p className="text-xs text-brandText-secondary leading-relaxed">
+              Paste transcribed text for <strong className="text-brandText-primary">{ocrTargetDoc.filename}</strong>, or import a plain text file to split and index it.
+            </p>
 
-              <div>
-                <div className="flex items-center justify-between mb-1">
-                  <label className="block text-xs font-semibold text-brandText-primary">
-                    Extracted Text Content
-                  </label>
-                  <label className="text-[11px] font-mono text-accent hover:underline cursor-pointer">
-                    <span>Import .txt / .md file</span>
-                    <input
-                      type="file"
-                      accept=".txt,.md,.markdown"
-                      className="hidden"
-                      onChange={async (e) => {
-                        const f = e.target.files?.[0];
-                        if (f) {
-                          const txt = await f.text();
-                          setOcrInputText(txt);
-                        }
-                      }}
-                    />
-                  </label>
-                </div>
-                <textarea
-                  value={ocrInputText}
-                  onChange={(e) => setOcrInputText(e.target.value)}
-                  rows={8}
-                  placeholder="Paste OCR text, markdown notes, or transcription here..."
-                  className="w-full px-3 py-2 text-xs rounded-control border border-brandBorder bg-surface-subtle focus:bg-surface focus:border-accent focus:outline-none transition-colors font-mono leading-relaxed"
-                />
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <label htmlFor="ocr-text-input" className="text-xs font-medium text-brandText-primary">
+                  Extracted text
+                </label>
+                <label className="text-xs text-accent hover:underline cursor-pointer">
+                  <span>Import .txt or .md</span>
+                  <input
+                    type="file"
+                    accept=".txt,.md,.markdown"
+                    className="sr-only"
+                    onChange={async (e) => {
+                      const f = e.target.files?.[0];
+                      if (f) {
+                        setOcrInputText(await f.text());
+                      }
+                    }}
+                  />
+                </label>
               </div>
+              <textarea
+                id="ocr-text-input"
+                value={ocrInputText}
+                onChange={(e) => setOcrInputText(e.target.value)}
+                rows={8}
+                placeholder="Paste text extracted from scanned pages..."
+                className="w-full rounded-control border border-brandBorder bg-surface p-3 text-xs leading-relaxed text-brandText-primary focus:border-accent focus:outline-none"
+              />
             </div>
 
-            <div className="pt-2 flex items-center justify-end gap-2 border-t border-brandBorder">
-              <button
-                type="button"
+            <div className="pt-3 flex items-center justify-end gap-2 border-t border-brandBorder">
+              <Button
+                variant="secondary"
+                size="sm"
                 onClick={() => {
                   setOcrModalOpen(false);
                   setOcrTargetDoc(null);
                 }}
-                className="px-3 py-1.5 rounded-control text-xs font-medium text-brandText-secondary hover:bg-surface-subtle transition-colors"
               >
                 Cancel
-              </button>
-              <button
-                type="button"
-                onClick={handleResolveOcr}
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
                 disabled={isResolvingOcr || !ocrInputText.trim()}
-                className="px-4 py-1.5 rounded-control bg-accent hover:bg-accent-hover text-white text-xs font-semibold shadow-subtle transition-all disabled:opacity-50"
+                onClick={handleResolveOcr}
               >
-                {isResolvingOcr ? "Processing..." : "Process and index"}
-              </button>
+                {isResolvingOcr ? "Indexing..." : "Process and index"}
+              </Button>
             </div>
           </div>
         </div>
