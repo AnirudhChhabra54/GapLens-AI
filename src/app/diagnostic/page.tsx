@@ -2,37 +2,43 @@
 
 // ==============================================================================
 // GapLens AI — Screen 4: Diagnostic Lab
-// File: src/app/diagnostic/page.tsx
-// Redesigned: Editorial light-first palette (warm ivory #F7F5F0, warm surface #FFFEFC,
-// slate-blue #4C6477, warm clay #85553F, charcoal text #252A2E).
-// Decoupled confidence capture, clean question typography, zero-leak rubric evaluation.
+// Focuses attention on the question and decoupled confidence selector.
+// Full error handling via readJsonResponse, zero-leak evaluation, plus
+// optional Misconception Trap Drill, Feynman Teach-Back, and Oral Viva panels.
 // ==============================================================================
 
-import React, { useMemo, useState, useEffect, Suspense } from "react";
+import React, { Suspense, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import {
-  Stethoscope,
-  ShieldCheck,
   AlertTriangle,
-  ChevronRight,
-  RotateCcw,
-  CheckCircle2,
-  XCircle,
-  Sparkles,
-  Clock,
-  BookOpen,
-  Target,
-  Brain,
-  X,
   ArrowRight,
+  BookOpen,
+  Brain,
+  CheckCircle2,
+  ChevronRight,
+  Clock,
   HelpCircle,
+  MessageSquare,
+  RotateCcw,
+  Target,
+  X,
+  XCircle,
 } from "lucide-react";
 import { useWorkspace } from "@/components/workspace-context";
 import { CitationBadge } from "@/components/citation-badge";
+import { readJsonResponse } from "@/lib/http";
 import type { ConfidenceLevel } from "@/types/database";
-import type { QuizEvaluationResponse } from "@/types/assessment";
-import { Card, PageHeader, StatusBadge, Button } from "@/components/ui/design-system";
+import type { QuizEvaluationResponse, RecordedAnswerEntry } from "@/types/assessment";
+import {
+  Button,
+  Card,
+  EmptyState,
+  InlineNotice,
+  PageHeader,
+  ProgressBar,
+  StatusBadge,
+} from "@/components/ui/design-system";
 import { cn } from "@/lib/utils";
 
 const DEMO_QUIZ_ID = "70000000-0000-0000-0000-000000000001";
@@ -52,7 +58,7 @@ const SAFE_QUIZ_QUESTIONS: SafeQuestion[] = [
     topic_id: "40000000-0000-0000-0000-000000000005",
     question_type: "mcq",
     question_text:
-      "Why is Peterson's algorithm NOT guaranteed to ensure mutual exclusion on modern multicore processors when compiled directly without synchronization intrinsics?",
+      "Why is Peterson's algorithm not guaranteed to ensure mutual exclusion on modern multicore processors when compiled directly without synchronization intrinsics?",
     options: [
       {
         id: "A",
@@ -77,14 +83,14 @@ const SAFE_QUIZ_QUESTIONS: SafeQuestion[] = [
     topic_id: "40000000-0000-0000-0000-000000000002",
     question_type: "short_answer",
     question_text:
-      "Distinguish between a TLB Miss and a Page Fault. In your explanation, specify what entity handles each event (hardware vs OS kernel) and the location from which the missing data is fetched.",
+      "Distinguish between a TLB miss and a page fault. Specify which entity handles each event (hardware vs OS kernel) and where the missing data is fetched from.",
     options: null,
   },
   {
     id: "80000000-0000-0000-0000-000000000003",
     topic_id: "40000000-0000-0000-0000-000000000006",
     question_type: "mcq",
-    question_text: "In Dijkstra's Banker's Algorithm, what defines a 'safe state'?",
+    question_text: "In Dijkstra's Banker's Algorithm, what defines a safe state?",
     options: [
       {
         id: "A",
@@ -112,33 +118,33 @@ const MODES: Array<{ id: QuizMode; label: string; description: string }> = [
   {
     id: "diagnostic",
     label: "Diagnostic screening",
-    description: "Balanced screening across assessed syllabus topics.",
+    description: "Balanced check across assessed syllabus topics.",
   },
   {
     id: "drill",
     label: "Topic drill",
-    description: "Target focused micro-concepts with deep practice.",
+    description: "Focused practice on weaker concepts.",
   },
   {
     id: "retest",
     label: "Weak-topic retest",
-    description: "Reassess low-mastery topics to update the Bayesian prior.",
+    description: "Reassess low-mastery topics to update your gap report.",
   },
   {
     id: "exam",
     label: "Exam simulation",
-    description: "High-weight multi-concept questions under standard rubric.",
+    description: "Timed 20-minute session graded against course rubrics.",
   },
 ];
 
 const CONFIDENCE_OPTIONS: Array<{ id: ConfidenceLevel; label: string; description: string }> = [
-  { id: "low", label: "Low confidence", description: "Uncertain / educated guess" },
-  { id: "medium", label: "Medium confidence", description: "Fairly sure of concept" },
-  { id: "high", label: "High confidence", description: "Completely certain of answer" },
+  { id: "low", label: "Low confidence", description: "Unsure or guessing" },
+  { id: "medium", label: "Medium confidence", description: "Fairly sure" },
+  { id: "high", label: "High confidence", description: "Certain of answer" },
 ];
 
 function DiagnosticContent() {
-  const { workspace, topics, documents, applyAssessmentResults, isDemo } = useWorkspace();
+  const { workspace, topics, documents, applyAssessmentResults, openCopilot, isDemo } = useWorkspace();
   const searchParams = useSearchParams();
   const urlMode = searchParams.get("mode") as QuizMode | null;
   const urlTopicId = searchParams.get("topicId");
@@ -156,7 +162,7 @@ function DiagnosticContent() {
   const [showHowItWorks, setShowHowItWorks] = useState(false);
   const [examSecondsLeft, setExamSecondsLeft] = useState(20 * 60);
 
-  // Dynamic AI question generator state & runner integration
+  // Dynamic question generator state
   const [generatingQuiz, setGeneratingQuiz] = useState(false);
   const [generatedQuestions, setGeneratedQuestions] = useState<any[] | null>(null);
   const [showGeneratorModal, setShowGeneratorModal] = useState(false);
@@ -164,16 +170,16 @@ function DiagnosticContent() {
   const [activeQuizSessionToken, setActiveQuizSessionToken] = useState<string | null>(null);
   const [activeCustomQuestions, setActiveCustomQuestions] = useState<SafeQuestion[] | null>(null);
 
-  // Feynman Teach-Back Evidence-Diff Audit state
+  // Feynman Teach-Back Audit state
   const [feynmanOpen, setFeynmanOpen] = useState(false);
-  const [feynmanTopicTitle, setFeynmanTopicTitle] = useState<string>("");
+  const [feynmanTopicTitle, setFeynmanTopicTitle] = useState("");
   const [feynmanExplanation, setFeynmanExplanation] = useState("");
   const [feynmanLoading, setFeynmanLoading] = useState(false);
   const [feynmanResult, setFeynmanResult] = useState<any | null>(null);
 
-  // Oral Viva Interrogation state
+  // Oral Viva state
   const [vivaOpen, setVivaOpen] = useState(false);
-  const [vivaTopicTitle, setVivaTopicTitle] = useState<string>("");
+  const [vivaTopicTitle, setVivaTopicTitle] = useState("");
   const [vivaTurns, setVivaTurns] = useState<Array<{ role: "examiner" | "student"; text: string }>>([]);
   const [vivaReply, setVivaReply] = useState("");
   const [vivaLoading, setVivaLoading] = useState(false);
@@ -186,7 +192,15 @@ function DiagnosticContent() {
     }
   }, [urlMode]);
 
-  // Exam simulation timer
+  useEffect(() => {
+    if (!showGeneratorModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setShowGeneratorModal(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showGeneratorModal]);
+
   useEffect(() => {
     if (mode !== "exam" || result !== null) return;
     setExamSecondsLeft(20 * 60);
@@ -202,72 +216,6 @@ function DiagnosticContent() {
     return () => clearInterval(interval);
   }, [mode, result]);
 
-  const generateDynamicQuizPreview = async () => {
-    setGeneratingQuiz(true);
-    setError(null);
-    try {
-      const res = await fetch("/api/quiz/generate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          workspaceId: workspace?.id || DEMO_WORKSPACE_ID,
-          targetCount: 4,
-          difficulty: 2,
-          quizMode: mode,
-          topicIds: urlTopicId ? [urlTopicId] : undefined,
-          topics,
-          documents,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || "Failed to generate dynamic questions.");
-      }
-      setGeneratedQuestions(data.questions || []);
-      setActiveQuizId(data.quizId || null);
-      setActiveQuizSessionToken(data.quizSessionToken || null);
-      setShowGeneratorModal(true);
-    } catch (err: any) {
-      setError(err?.message || "Failed to run AI question generator.");
-    } finally {
-      setGeneratingQuiz(false);
-    }
-  };
-
-  // Auto-generate for deep-linked targeted topic if custom workspace
-  useEffect(() => {
-    if (urlTopicId && !activeCustomQuestions && workspace?.id && !isDemo) {
-      fetch("/api/quiz/generate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          workspaceId: workspace.id,
-          topicIds: [urlTopicId],
-          targetCount: 3,
-          quizMode: mode,
-          topics,
-          documents,
-        }),
-      })
-        .then((res) => res.json())
-        .then((data) => {
-          if (data.success && data.questions?.length > 0) {
-            const mapped: SafeQuestion[] = data.questions.map((g: any) => ({
-              id: g.id,
-              topic_id: g.topicId,
-              question_type: g.questionType,
-              question_text: g.questionText,
-              options: g.options,
-            }));
-            setActiveCustomQuestions(mapped);
-            setActiveQuizId(data.quizId || null);
-            setActiveQuizSessionToken(data.quizSessionToken || null);
-          }
-        })
-        .catch(() => undefined);
-    }
-  }, [urlTopicId, workspace?.id, isDemo, activeCustomQuestions, mode, topics, documents]);
-
   const weakTopicIds = useMemo(
     () => new Set(topics.filter((t) => t.classification === "weak").map((t) => t.id)),
     [topics]
@@ -277,9 +225,7 @@ function DiagnosticContent() {
     if (activeCustomQuestions && activeCustomQuestions.length > 0) {
       return activeCustomQuestions;
     }
-    if (!isDemo) {
-      return [];
-    }
+    if (!isDemo) return [];
     if (urlTopicId) {
       const matching = SAFE_QUIZ_QUESTIONS.filter((q) => q.topic_id === urlTopicId);
       if (matching.length > 0) return matching;
@@ -300,7 +246,7 @@ function DiagnosticContent() {
   const answeredCount = questions.filter(
     (q) => (responses[q.id] || "").trim().length > 0 && Boolean(confidence[q.id])
   ).length;
-  const allAnswered = answeredCount === questions.length;
+  const allAnswered = questions.length > 0 && answeredCount === questions.length;
   const activeConfidence = activeQuestion ? confidence[activeQuestion.id] : undefined;
 
   const reset = () => {
@@ -315,6 +261,149 @@ function DiagnosticContent() {
   const changeMode = (next: QuizMode) => {
     setMode(next);
     reset();
+  };
+
+  const generateDynamicQuizPreview = async () => {
+    setGeneratingQuiz(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/quiz/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          workspaceId: workspace?.id || DEMO_WORKSPACE_ID,
+          targetCount: 4,
+          difficulty: 2,
+          quizMode: mode,
+          topicIds: urlTopicId ? [urlTopicId] : undefined,
+          topics,
+          documents,
+        }),
+      });
+      const data = await readJsonResponse(res);
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || "Could not generate questions right now.");
+      }
+      setGeneratedQuestions(data.questions || []);
+      setActiveQuizId(data.quizId || null);
+      setActiveQuizSessionToken(data.quizSessionToken || null);
+      setShowGeneratorModal(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not generate custom questions.");
+    } finally {
+      setGeneratingQuiz(false);
+    }
+  };
+
+  const launchTrapDrill = async () => {
+    const trapTopics = topics
+      .filter((t) => (t.blind_spot_count || 0) > 0 || t.classification === "weak")
+      .slice(0, 3)
+      .map((t) => t.id);
+    setGeneratingQuiz(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/quiz/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          workspaceId: workspace?.id || DEMO_WORKSPACE_ID,
+          topicIds: trapTopics,
+          targetCount: 3,
+          difficulty: 3,
+          quizMode: "drill",
+          topics,
+          documents,
+        }),
+      });
+      const data = await readJsonResponse(res);
+      if (!res.ok || !data.questions?.length) {
+        throw new Error(data.error || "Could not generate misconception drill questions.");
+      }
+      setActiveCustomQuestions(
+        data.questions.map((g: any) => ({
+          id: g.id,
+          topic_id: g.topicId,
+          question_type: g.questionType,
+          question_text: g.questionText,
+          options: g.options,
+        }))
+      );
+      setActiveQuizId(data.quizId || null);
+      setActiveQuizSessionToken(data.quizSessionToken || null);
+      reset();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not launch misconception drill.");
+    } finally {
+      setGeneratingQuiz(false);
+    }
+  };
+
+  const startVivaForTopic = async (targetTopic: string) => {
+    setError(null);
+    setVivaTopicTitle(targetTopic);
+    setVivaTurns([]);
+    setVivaDepthScore(null);
+    setVivaComplete(false);
+    setVivaLoading(true);
+    try {
+      const res = await fetch("/api/viva/probe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          workspaceId: workspace?.id || DEMO_WORKSPACE_ID,
+          topicTitle: targetTopic,
+          history: [],
+        }),
+      });
+      const data = await readJsonResponse(res);
+      if (!res.ok || !data.examinerPrompt) {
+        throw new Error(data.error || "Could not start the oral viva session.");
+      }
+      setVivaTurns([{ role: "examiner", text: data.examinerPrompt }]);
+      setVivaDepthScore(data.depthScore ?? null);
+      setVivaComplete(Boolean(data.isComplete));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not start the oral viva session.");
+    } finally {
+      setVivaLoading(false);
+    }
+  };
+
+  const submitVivaDefense = async () => {
+    const reply = vivaReply.trim();
+    if (!reply || vivaLoading) return;
+    setError(null);
+    const prevTurns = vivaTurns;
+    const nextHistory = [...prevTurns, { role: "student" as const, text: reply }];
+    setVivaTurns(nextHistory);
+    setVivaReply("");
+    setVivaLoading(true);
+    try {
+      const res = await fetch("/api/viva/probe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          workspaceId: workspace?.id || DEMO_WORKSPACE_ID,
+          topicTitle: vivaTopicTitle || topics[0]?.title || "Course topic",
+          history: prevTurns,
+          studentReply: reply,
+        }),
+      });
+      const data = await readJsonResponse(res);
+      if (!res.ok || !data.examinerPrompt) {
+        throw new Error(data.error || "Could not evaluate your viva response.");
+      }
+      setVivaTurns([...nextHistory, { role: "examiner", text: data.examinerPrompt }]);
+      setVivaDepthScore(data.depthScore ?? null);
+      setVivaComplete(Boolean(data.isComplete));
+    } catch (err) {
+      setVivaTurns(prevTurns);
+      setVivaReply(reply);
+      setError(err instanceof Error ? err.message : "Could not evaluate your viva response.");
+    } finally {
+      setVivaLoading(false);
+    }
   };
 
   const applyEvaluationToWorkspace = (evaluation: QuizEvaluationResponse, data: any) => {
@@ -333,23 +422,41 @@ function DiagnosticContent() {
             SAFE_QUIZ_QUESTIONS.find((q) => q.id === answer.questionId);
           const topic = topics.find((t) => t.id === answer.topicId);
           const citation = answer.citation;
-          const item = {
-            topicId: answer.topicId,
-            topicTitle: topic?.title || "Assessed topic",
-            questionId: answer.questionId,
-            questionText: question?.question_text || "Diagnostic question",
-            studentResponse: responses[answer.questionId] || "",
-            correctAnswer: answer.correctAnswer,
-            confidence: answer.confidence,
-            evidenceQuote: citation?.quote || answer.explanation || "",
-            citation,
-            remedyAction: citation
-              ? `Review ${citation.documentName} p. ${citation.pageStart}-${citation.pageEnd} and re-test this concept.`
-              : "Review the source section and re-test this concept.",
-          };
-          return [answer.topicId, item] as const;
+          return [
+            answer.topicId,
+            {
+              topicId: answer.topicId,
+              topicTitle: topic?.title || "Assessed topic",
+              questionId: answer.questionId,
+              questionText: question?.question_text || "Diagnostic question",
+              studentResponse: responses[answer.questionId] || "",
+              correctAnswer: answer.correctAnswer,
+              confidence: answer.confidence,
+              evidenceQuote: citation?.quote || answer.explanation || "",
+              citation,
+              remedyAction: citation
+                ? `Review ${citation.documentName} pp. ${citation.pageStart}–${citation.pageEnd} and retest this topic.`
+                : "Review the cited source section and retest this topic.",
+            },
+          ] as const;
         })
     );
+
+    const submissionTimestamp = new Date().toISOString();
+    const recordedAnswers: RecordedAnswerEntry[] = evaluation.answers.map((answer) => {
+      const topic = topics.find((t) => t.id === answer.topicId);
+      return {
+        id: `${evaluation.quizId}:${answer.questionId}:${submissionTimestamp}`,
+        topicId: answer.topicId,
+        topicTitle: topic?.title || "Assessed topic",
+        questionId: answer.questionId,
+        confidence: answer.confidence,
+        score: answer.score,
+        isCorrect: answer.isCorrect,
+        isBlindSpot: answer.isBlindSpot,
+        answeredAt: submissionTimestamp,
+      };
+    });
 
     applyAssessmentResults(
       Object.entries(evaluation.masteryDeltas).map(([topicId, delta]) => ({
@@ -361,19 +468,20 @@ function DiagnosticContent() {
         correctAttempts: delta.correctAttempts,
         isBlindSpot: blindSpotTopicIds.has(topicId),
         blindSpot: blindSpotByTopic.get(topicId),
-      }))
+      })),
+      recordedAnswers
     );
 
     setPlanMessage(
       data?.planUpdated
-        ? "Pending revision tasks were automatically prioritized based on your updated mastery."
-        : "Workspace plan refreshed with new Bayesian mastery evidence."
+        ? "Pending study tasks were reprioritized using your updated mastery."
+        : "Your learning gaps and study plan now reflect this assessment."
     );
   };
 
-  const submit = async () => {
-    if (!allAnswered) {
-      setError("Please answer every question and select your confidence level before submitting.");
+  const submit = async (allowIncomplete = false) => {
+    if (!allowIncomplete && !allAnswered) {
+      setError("Answer every question and select a confidence level before submitting.");
       return;
     }
 
@@ -381,44 +489,6 @@ function DiagnosticContent() {
     setError(null);
     setPlanMessage(null);
 
-    try {
-      const payload = {
-        quizId: activeQuizId || (isDemo ? DEMO_QUIZ_ID : crypto.randomUUID()),
-        workspaceId: workspace?.id || DEMO_WORKSPACE_ID,
-        quizSessionToken: activeQuizSessionToken,
-        answers: questions.map((q) => ({
-          questionId: q.id,
-          response: responses[q.id],
-          confidence: confidence[q.id] || "medium",
-          questionText: q.question_text,
-          questionType: q.question_type,
-          options: q.options,
-          topicId: q.topic_id,
-        })),
-      };
-
-      const res = await fetch("/api/quiz/evaluate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json();
-
-      if (!res.ok) {
-        throw new Error(data?.error || "The evaluation service rejected this submission.");
-      }
-
-      applyEvaluationToWorkspace(data as QuizEvaluationResponse, data);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const submitExamOnExpiry = async () => {
-    setLoading(true);
-    setError(null);
     try {
       const payload = {
         quizId: activeQuizId || (isDemo ? DEMO_QUIZ_ID : crypto.randomUUID()),
@@ -434,17 +504,20 @@ function DiagnosticContent() {
           topicId: q.topic_id,
         })),
       };
+
       const res = await fetch("/api/quiz/evaluate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      const data = await res.json();
-      if (res.ok) {
-        applyEvaluationToWorkspace(data as QuizEvaluationResponse, data);
+      const data = await readJsonResponse(res);
+      if (!res.ok) {
+        throw new Error(data.error || "Could not evaluate your submission.");
       }
-    } catch (err: any) {
-      setError(err?.message || "Failed to submit exam.");
+
+      applyEvaluationToWorkspace(data as QuizEvaluationResponse, data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not evaluate your submission.");
     } finally {
       setLoading(false);
     }
@@ -452,7 +525,7 @@ function DiagnosticContent() {
 
   useEffect(() => {
     if (mode === "exam" && examSecondsLeft === 0 && !result && !loading && questions.length > 0) {
-      submitExamOnExpiry();
+      submit(true);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [examSecondsLeft, mode, result, loading, questions.length]);
@@ -460,303 +533,238 @@ function DiagnosticContent() {
   const activeModeInfo = MODES.find((m) => m.id === mode);
 
   return (
-    <div className="space-y-8 max-w-5xl mx-auto">
-      {/* =========================================================================
-          PAGE HEADER
-          ========================================================================= */}
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-6 border-b border-brandBorder">
+    <div className="space-y-6 max-w-4xl mx-auto">
+      {/* Header */}
+      <div className="pb-6 border-b border-brandBorder">
         <PageHeader
           title="Check your understanding"
-          description="Answer questions based on your course material. Rate your confidence before your result is revealed."
-        />
-
-        <div className="flex items-center gap-2.5">
-          {mode === "exam" && !result && (
-            <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-control bg-[#FAF2EE] border border-[#E8CFC4] text-[#85553F] font-mono text-xs font-semibold">
-              <Clock className="h-3.5 w-3.5 animate-pulse text-accent" />
-              <span>
-                Exam Timer: {Math.floor(examSecondsLeft / 60)}:{(examSecondsLeft % 60).toString().padStart(2, "0")}
-              </span>
+          description="Answer questions grounded in your course materials. Rate how confident you are before results are revealed."
+          action={
+            <div className="flex flex-wrap items-center gap-2">
+              {mode === "exam" && !result && (
+                <span className="inline-flex items-center gap-1.5 h-8 px-3 rounded-control bg-warm-soft border border-[#DEC8BD] text-warm text-xs font-medium tabular-nums">
+                  <Clock className="h-3.5 w-3.5" strokeWidth={1.6} />
+                  {Math.floor(examSecondsLeft / 60)}:{String(examSecondsLeft % 60).padStart(2, "0")}
+                </span>
+              )}
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={generateDynamicQuizPreview}
+                disabled={generatingQuiz}
+              >
+                {generatingQuiz ? "Generating..." : "Generate custom questions"}
+              </Button>
             </div>
-          )}
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={generateDynamicQuizPreview}
-            disabled={generatingQuiz}
-            className="shrink-0"
-          >
-            <Sparkles className="h-3.5 w-3.5 text-accent" />
-            <span>{generatingQuiz ? "Generating..." : "Preview AI Question Generator"}</span>
-          </Button>
-        </div>
+          }
+        />
       </div>
 
-      {/* =========================================================================
-          COMPACT ASSESSMENT MODE SELECTOR
-          ========================================================================= */}
-      <div className="space-y-2">
-        <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-control bg-surface-subtle border border-brandBorder text-xs">
+      {/* Mode Selector */}
+      <div className="space-y-2.5">
+        <div
+          role="tablist"
+          aria-label="Assessment mode"
+          className="inline-flex flex-wrap items-center gap-1 p-1 rounded-control bg-surface-subtle border border-brandBorder"
+        >
           {MODES.map((m) => (
             <button
               key={m.id}
+              role="tab"
               type="button"
+              aria-selected={mode === m.id}
               onClick={() => changeMode(m.id)}
               className={cn(
-                "px-3 py-1.5 rounded-control transition-colors font-medium",
+                "px-3 py-1.5 rounded text-xs font-medium transition-colors whitespace-nowrap",
                 mode === m.id
-                  ? "bg-surface text-brandText-primary shadow-xs border border-brandBorder font-semibold"
-                  : "text-brandText-muted hover:text-brandText-primary border border-transparent"
+                  ? "bg-surface text-brandText-primary shadow-subtle"
+                  : "text-brandText-secondary hover:text-brandText-primary"
               )}
             >
               {m.label}
             </button>
           ))}
         </div>
-        <p className="text-xs text-brandText-muted px-1">
-          {activeModeInfo?.description}
-        </p>
 
-        {/* Adversarial Misconception Trap Lab + Feynman Teach-Back Bar */}
-        {topics.length > 0 && (
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <p className="text-xs text-brandText-secondary">{activeModeInfo?.description}</p>
+
+          {topics.length > 0 && (
             <div className="flex flex-wrap items-center gap-2">
               {topics.some((t) => (t.blind_spot_count || 0) > 0 || t.classification === "weak") && (
                 <Button
-                  variant="secondary"
+                  type="button"
+                  variant="quiet"
                   size="sm"
                   disabled={generatingQuiz}
-                  onClick={async () => {
-                    const trapTopics = topics
-                      .filter((t) => (t.blind_spot_count || 0) > 0 || t.classification === "weak")
-                      .slice(0, 3)
-                      .map((t) => t.id);
-                    setGeneratingQuiz(true);
-                    setError(null);
-                    try {
-                      const res = await fetch("/api/quiz/generate", {
-                        method: "POST",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({
-                          workspaceId: workspace?.id || DEMO_WORKSPACE_ID,
-                          topicIds: trapTopics,
-                          targetCount: 3,
-                          difficulty: 3,
-                          quizMode: "drill",
-                          topics,
-                          documents,
-                        }),
-                      });
-                      const data = await res.json();
-                      if (res.ok && data.questions?.length > 0) {
-                        setActiveCustomQuestions(
-                          data.questions.map((g: any) => ({
-                            id: g.id,
-                            topic_id: g.topicId,
-                            question_type: g.questionType,
-                            question_text: g.questionText,
-                            options: g.options,
-                          }))
-                        );
-                        setActiveQuizId(data.quizId || null);
-                        setActiveQuizSessionToken(data.quizSessionToken || null);
-                        reset();
-                      }
-                    } finally {
-                      setGeneratingQuiz(false);
-                    }
-                  }}
+                  onClick={launchTrapDrill}
+                  className="text-warm"
                 >
-                  <AlertTriangle className="h-3.5 w-3.5 text-[#C27803]" />
-                  <span>Launch Misconception Trap Drill</span>
+                  <AlertTriangle className="h-3.5 w-3.5" strokeWidth={1.6} />
+                  <span>Misconception drill</span>
                 </Button>
               )}
 
               <Button
-                variant="secondary"
+                type="button"
+                variant="quiet"
                 size="sm"
                 onClick={() => {
-                  if (!feynmanTopicTitle && topics[0]?.title) {
-                    setFeynmanTopicTitle(topics[0].title);
-                  }
+                  if (!feynmanTopicTitle && topics[0]?.title) setFeynmanTopicTitle(topics[0].title);
                   setFeynmanOpen((p) => !p);
                 }}
               >
-                <BookOpen className="h-3.5 w-3.5 text-accent" />
-                <span>{feynmanOpen ? "Hide Feynman Teach-Back Audit" : "Feynman Teach-Back Audit"}</span>
+                <BookOpen className="h-3.5 w-3.5" strokeWidth={1.6} />
+                <span>{feynmanOpen ? "Hide teach-back" : "Teach-back check"}</span>
               </Button>
 
               <Button
-                variant="secondary"
+                type="button"
+                variant="quiet"
                 size="sm"
-                onClick={async () => {
+                onClick={() => {
                   const nextOpen = !vivaOpen;
                   setVivaOpen(nextOpen);
                   if (nextOpen && vivaTurns.length === 0) {
-                    const target = vivaTopicTitle || topics[0]?.title || "Course Topic";
-                    if (!vivaTopicTitle) setVivaTopicTitle(target);
-                    setVivaLoading(true);
-                    try {
-                      const res = await fetch("/api/viva/probe", {
-                        method: "POST",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({
-                          workspaceId: workspace?.id || DEMO_WORKSPACE_ID,
-                          topicTitle: target,
-                          history: [],
-                        }),
-                      });
-                      const data = await res.json();
-                      if (res.ok && data.examinerPrompt) {
-                        setVivaTurns([{ role: "examiner", text: data.examinerPrompt }]);
-                        setVivaDepthScore(data.depthScore ?? null);
-                        setVivaComplete(Boolean(data.isComplete));
-                      }
-                    } finally {
-                      setVivaLoading(false);
-                    }
+                    startVivaForTopic(vivaTopicTitle || topics[0]?.title || "Course topic");
                   }
                 }}
               >
-                <Sparkles className="h-3.5 w-3.5 text-accent" />
-                <span>{vivaOpen ? "Hide Oral Viva" : "Oral Viva Mode"}</span>
+                <MessageSquare className="h-3.5 w-3.5" strokeWidth={1.6} />
+                <span>{vivaOpen ? "Hide oral viva" : "Oral viva"}</span>
               </Button>
             </div>
-          </div>
-        )}
+          )}
+        </div>
       </div>
 
-      {/* Oral Viva Follow-Up Interrogation Panel */}
+      {error && <InlineNotice variant="danger">{error}</InlineNotice>}
+
+      {/* Oral Viva Panel */}
       {vivaOpen && topics.length > 0 && (
-        <Card className="space-y-4 border-accent/30">
-          <div className="flex items-center justify-between border-b border-brandBorder pb-3">
-            <div>
-              <h3 className="text-sm font-semibold text-brandText-primary flex items-center gap-2">
-                <Sparkles className="h-4 w-4 text-accent" />
-                <span>Sub-Second Oral Viva Interrogation</span>
+        <Card className="space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-brandBorder pb-3">
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-medium text-brandText-primary">Oral viva practice</h2>
                 {vivaDepthScore !== null && (
-                  <span className="rounded bg-accent-soft px-2 py-0.5 text-[10px] font-mono text-accent">
-                    Depth: {Math.round(vivaDepthScore)}/100
-                  </span>
+                  <StatusBadge variant="info" label={`Depth ${Math.round(vivaDepthScore)}/100`} />
                 )}
-              </h3>
-              <p className="text-xs text-brandText-secondary mt-0.5">
-                Multi-turn viva probe powered by Groq LPU. Weak or vague answers trigger immediate mechanism follow-ups.
+              </div>
+              <p className="text-xs text-brandText-secondary">
+                Answer follow-up probes on a topic. Press Enter to send your defense.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => setVivaOpen(false)}
-              className="p-1 text-brandText-muted hover:text-brandText-primary"
-              aria-label="Close Oral Viva panel"
-            >
-              <X className="h-4 w-4" />
-            </button>
+
+            <div className="flex items-center gap-2">
+              <label htmlFor="viva-topic-select" className="sr-only">
+                Oral viva topic
+              </label>
+              <select
+                id="viva-topic-select"
+                value={vivaTopicTitle || topics[0]?.title || ""}
+                onChange={(e) => startVivaForTopic(e.target.value)}
+                className="h-8 rounded-control border border-brandBorder bg-surface-subtle px-2 text-xs text-brandText-primary focus:border-accent focus:outline-none max-w-[200px]"
+              >
+                {topics.map((t) => (
+                  <option key={t.id} value={t.title}>
+                    {t.title}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() => setVivaOpen(false)}
+                aria-label="Close oral viva panel"
+                className="h-8 w-8 flex items-center justify-center rounded-control text-brandText-muted hover:bg-surface-subtle"
+              >
+                <X className="h-4 w-4" strokeWidth={1.6} />
+              </button>
+            </div>
           </div>
 
-          <div className="space-y-2.5 max-h-60 overflow-y-auto text-xs">
+          <div className="space-y-2.5 max-h-64 overflow-y-auto text-xs" aria-live="polite">
             {vivaTurns.map((turn, idx) => (
               <div
                 key={idx}
                 className={cn(
-                  "rounded-control p-3 border",
+                  "rounded-card p-3 border leading-relaxed",
                   turn.role === "examiner"
                     ? "bg-surface-subtle border-brandBorder text-brandText-primary"
-                    : "bg-accent-soft/30 border-accent/30 text-brandText-primary ml-6"
+                    : "bg-accent-soft/60 border-[#C8D6DE] text-brandText-primary ml-6"
                 )}
               >
-                <span className="font-mono text-[10px] uppercase font-semibold text-accent block mb-0.5">
-                  {turn.role === "examiner" ? "Examiner" : "Your Answer"}
-                </span>
-                <p className="leading-relaxed">{turn.text}</p>
+                <p className="text-[11px] font-medium text-accent mb-0.5">
+                  {turn.role === "examiner" ? "Examiner" : "Your response"}
+                </p>
+                <p>{turn.text}</p>
               </div>
             ))}
             {vivaLoading && (
-              <p className="text-xs font-mono text-brandText-muted italic">Examiner formulating probe...</p>
+              <p className="text-xs text-brandText-muted">Preparing next question...</p>
             )}
           </div>
 
           {!vivaComplete && (
-            <div className="flex gap-2">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                submitVivaDefense();
+              }}
+              className="flex items-center gap-2"
+            >
+              <label htmlFor="viva-defense-input" className="sr-only">
+                Your oral viva defense
+              </label>
               <input
+                id="viva-defense-input"
                 type="text"
                 value={vivaReply}
                 onChange={(e) => setVivaReply(e.target.value)}
-                placeholder="Type your viva defense here..."
-                className="flex-1 rounded-control border border-brandBorder bg-surface px-3 py-2 text-xs text-brandText-primary focus:border-accent focus:outline-none"
+                placeholder="Type your explanation and press Enter"
+                className="flex-1 h-9 rounded-control border border-brandBorder bg-surface px-3 text-xs text-brandText-primary focus:border-accent focus:outline-none"
               />
-              <Button
-                variant="primary"
-                size="sm"
-                disabled={vivaLoading || !vivaReply.trim()}
-                onClick={async () => {
-                  const reply = vivaReply.trim();
-                  if (!reply) return;
-                  const nextHistory = [...vivaTurns, { role: "student" as const, text: reply }];
-                  setVivaTurns(nextHistory);
-                  setVivaReply("");
-                  setVivaLoading(true);
-                  try {
-                    const res = await fetch("/api/viva/probe", {
-                      method: "POST",
-                      headers: { "Content-Type": "application/json" },
-                      body: JSON.stringify({
-                        workspaceId: workspace?.id || DEMO_WORKSPACE_ID,
-                        topicTitle: vivaTopicTitle || topics[0]?.title || "Course Topic",
-                        history: vivaTurns,
-                        studentReply: reply,
-                      }),
-                    });
-                    const data = await res.json();
-                    if (res.ok && data.examinerPrompt) {
-                      setVivaTurns([...nextHistory, { role: "examiner", text: data.examinerPrompt }]);
-                      setVivaDepthScore(data.depthScore ?? null);
-                      setVivaComplete(Boolean(data.isComplete));
-                    }
-                  } finally {
-                    setVivaLoading(false);
-                  }
-                }}
-              >
-                <span>Submit Defense</span>
+              <Button type="submit" variant="primary" size="sm" disabled={vivaLoading || !vivaReply.trim()}>
+                Send
               </Button>
-            </div>
+            </form>
           )}
         </Card>
       )}
 
-      {/* Feynman Teach-Back Evidence-Diff Grader Panel */}
+      {/* Feynman Teach-Back Panel */}
       {feynmanOpen && topics.length > 0 && (
-        <Card className="space-y-4 border-accent/30">
+        <Card className="space-y-4">
           <div className="flex items-center justify-between border-b border-brandBorder pb-3">
             <div>
-              <h3 className="text-sm font-semibold text-brandText-primary flex items-center gap-2">
-                <Sparkles className="h-4 w-4 text-accent" />
-                <span>Feynman Teach-Back Evidence-Diff Grader</span>
-              </h3>
+              <h2 className="text-sm font-medium text-brandText-primary">
+                Feynman teach-back check
+              </h2>
               <p className="text-xs text-brandText-secondary mt-0.5">
-                Explain a concept in your own words. GapLens audits every claim against your textbook chunks for accuracy, omissions, and contradictions.
+                Explain a topic in your own words to compare your claims against indexed course passages.
               </p>
             </div>
             <button
               type="button"
               onClick={() => setFeynmanOpen(false)}
-              className="p-1 text-brandText-muted hover:text-brandText-primary"
-              aria-label="Close Feynman panel"
+              aria-label="Close teach-back panel"
+              className="h-8 w-8 flex items-center justify-center rounded-control text-brandText-muted hover:bg-surface-subtle"
             >
-              <X className="h-4 w-4" />
+              <X className="h-4 w-4" strokeWidth={1.6} />
             </button>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div>
-              <label className="block text-xs font-semibold text-brandText-primary mb-1">
-                Select Topic to Teach
+              <label htmlFor="feynman-topic" className="block text-xs font-medium text-brandText-primary mb-1.5">
+                Topic
               </label>
               <select
+                id="feynman-topic"
                 value={feynmanTopicTitle || topics[0]?.title || ""}
                 onChange={(e) => setFeynmanTopicTitle(e.target.value)}
-                className="w-full rounded-control border border-brandBorder bg-surface px-3 py-2 text-xs text-brandText-primary focus:border-accent focus:outline-none"
+                className="w-full h-9 rounded-control border border-brandBorder bg-surface px-2.5 text-xs text-brandText-primary focus:border-accent focus:outline-none"
               >
                 {topics.map((t) => (
                   <option key={t.id} value={t.title}>
@@ -766,21 +774,23 @@ function DiagnosticContent() {
               </select>
             </div>
             <div className="md:col-span-2">
-              <label className="block text-xs font-semibold text-brandText-primary mb-1">
-                Your Explanation (Teach it clearly without notes)
+              <label htmlFor="feynman-explanation" className="block text-xs font-medium text-brandText-primary mb-1.5">
+                Your explanation
               </label>
               <textarea
+                id="feynman-explanation"
                 rows={3}
                 value={feynmanExplanation}
                 onChange={(e) => setFeynmanExplanation(e.target.value)}
                 placeholder="Explain the core mechanism, edge cases, and why it works..."
-                className="w-full rounded-control border border-brandBorder bg-surface px-3 py-2 text-xs text-brandText-primary focus:border-accent focus:outline-none"
+                className="w-full rounded-control border border-brandBorder bg-surface p-3 text-xs text-brandText-primary focus:border-accent focus:outline-none leading-relaxed"
               />
             </div>
           </div>
 
           <div className="flex justify-end">
             <Button
+              type="button"
               variant="primary"
               size="sm"
               disabled={feynmanLoading || feynmanExplanation.trim().length < 15}
@@ -793,73 +803,69 @@ function DiagnosticContent() {
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify({
                       workspaceId: workspace?.id || DEMO_WORKSPACE_ID,
-                      topicTitle: feynmanTopicTitle || topics[0]?.title || "Course Topic",
+                      topicTitle: feynmanTopicTitle || topics[0]?.title || "Course topic",
                       explanation: feynmanExplanation,
                       topics,
                       documents,
                     }),
                   });
-                  const data = await res.json();
+                  const data = await readJsonResponse(res);
                   if (!res.ok || !data.success) {
-                    throw new Error(data.error || "Failed to audit explanation.");
+                    throw new Error(data.error || "Could not audit your explanation.");
                   }
                   setFeynmanResult(data);
-                } catch (err: any) {
-                  setError(err?.message || "Feynman audit failed.");
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : "Teach-back check failed.");
                 } finally {
                   setFeynmanLoading(false);
                 }
               }}
             >
-              <span>{feynmanLoading ? "Auditing against course evidence..." : "Run Evidence-Diff Audit"}</span>
+              {feynmanLoading ? "Checking against notes..." : "Check explanation"}
             </Button>
           </div>
 
           {feynmanResult && (
             <div className="space-y-3 pt-3 border-t border-brandBorder text-xs">
-              <div className="flex items-center justify-between">
-                <span className="font-semibold text-brandText-primary">
-                  Audit Summary: {feynmanResult.summaryFeedback}
-                </span>
-                <span className="font-mono font-semibold px-2.5 py-1 rounded bg-accent-soft text-accent">
-                  Rigor Score: {Math.round(feynmanResult.rigorScore)}/100
-                </span>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="font-medium text-brandText-primary">{feynmanResult.summaryFeedback}</p>
+                <StatusBadge variant="info" label={`Rigor ${Math.round(feynmanResult.rigorScore)}/100`} />
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                <div className="rounded-control border border-[#CDE5DB] bg-[#F4F8F6] p-3 space-y-1.5">
-                  <span className="font-mono text-[10px] uppercase font-semibold text-status-success block">
-                    Verified Claims ({feynmanResult.verifiedClaims?.length || 0})
-                  </span>
+                <div className="rounded-control border border-[#C3DCCF] bg-status-successSoft/60 p-3 space-y-1.5">
+                  <p className="font-medium text-status-success">
+                    Accurate ({feynmanResult.verifiedClaims?.length || 0})
+                  </p>
                   {(feynmanResult.verifiedClaims || []).map((c: any, i: number) => (
-                    <div key={i} className="text-[11px] text-brandText-primary">
-                      • {c.claim} <span className="text-brandText-muted font-mono">({c.pageRange})</span>
-                    </div>
+                    <p key={i} className="text-brandText-primary leading-relaxed">
+                      {c.claim} <span className="text-brandText-muted tabular-nums">({c.pageRange})</span>
+                    </p>
                   ))}
                 </div>
 
-                <div className="rounded-control border border-[#E8CFC4] bg-[#FEF9F2] p-3 space-y-1.5">
-                  <span className="font-mono text-[10px] uppercase font-semibold text-[#C27803] block">
-                    Omitted Mechanisms ({feynmanResult.omittedMechanisms?.length || 0})
-                  </span>
+                <div className="rounded-control border border-[#E5D7B7] bg-status-warningSoft/60 p-3 space-y-1.5">
+                  <p className="font-medium text-status-warning">
+                    Missing details ({feynmanResult.omittedMechanisms?.length || 0})
+                  </p>
                   {(feynmanResult.omittedMechanisms || []).map((o: any, i: number) => (
-                    <div key={i} className="text-[11px] text-brandText-primary">
-                      • <strong>{o.mechanism}:</strong> {o.whyItMatters}
-                    </div>
+                    <p key={i} className="text-brandText-primary leading-relaxed">
+                      <strong>{o.mechanism}:</strong> {o.whyItMatters}
+                    </p>
                   ))}
                 </div>
 
-                <div className="rounded-control border border-[#E4C9C7] bg-status-dangerSoft p-3 space-y-1.5">
-                  <span className="font-mono text-[10px] uppercase font-semibold text-status-danger block">
+                <div className="rounded-control border border-[#E4C9C7] bg-status-dangerSoft/60 p-3 space-y-1.5">
+                  <p className="font-medium text-status-danger">
                     Contradictions ({feynmanResult.contradictions?.length || 0})
-                  </span>
+                  </p>
                   {(feynmanResult.contradictions || []).length === 0 ? (
-                    <span className="text-[11px] text-brandText-muted">No factual contradictions detected.</span>
+                    <p className="text-brandText-muted">No contradictions detected.</p>
                   ) : (
                     (feynmanResult.contradictions || []).map((x: any, i: number) => (
-                      <div key={i} className="text-[11px] text-brandText-primary">
-                        • <strong>{x.flawedStatement}</strong> → {x.correction}
-                      </div>
+                      <p key={i} className="text-brandText-primary leading-relaxed">
+                        <strong>{x.flawedStatement}</strong> — {x.correction}
+                      </p>
                     ))
                   )}
                 </div>
@@ -869,296 +875,265 @@ function DiagnosticContent() {
         </Card>
       )}
 
-      {/* =========================================================================
-          ASSESSMENT BODY: QUESTION VIEW OR RESULTS
-          ========================================================================= */}
+      {/* Main Question Area or Results */}
       {!result ? (
         questions.length === 0 ? (
-          <div className="max-w-3xl mx-auto">
-            <Card className="text-center py-12 px-6 space-y-4">
-              <div className="mx-auto w-12 h-12 rounded-full bg-accent-soft flex items-center justify-center text-accent">
-                <Sparkles className="h-6 w-6" />
-              </div>
-              <div className="space-y-1.5 max-w-md mx-auto">
-                <h3 className="text-base font-semibold text-brandText-primary">
-                  No active diagnostic assessment
-                </h3>
-                <p className="text-xs text-brandText-secondary leading-relaxed">
-                  Generate an AI diagnostic screening grounded in your course materials. Questions are dynamically created with grading rubrics and citation references.
-                </p>
-              </div>
-              <div className="pt-2">
-                <Button
-                  variant="primary"
-                  onClick={generateDynamicQuizPreview}
-                  disabled={generatingQuiz}
-                >
-                  <Sparkles className="h-4 w-4" />
-                  <span>{generatingQuiz ? "Generating questions..." : "Generate diagnostic screening"}</span>
+          topics.length === 0 ? (
+            <EmptyState
+              icon={Target}
+              title="No topics to test yet"
+              description="Diagnostic questions are generated from your course topics. Upload a syllabus or notes and extract topics first."
+              action={
+                <Link href="/materials">
+                  <Button variant="primary" tabIndex={-1}>Go to course materials</Button>
+                </Link>
+              }
+            />
+          ) : (
+            <EmptyState
+              icon={Target}
+              title="No active assessment"
+              description="Generate questions from your indexed course materials to start a diagnostic check."
+              action={
+                <Button variant="primary" disabled={generatingQuiz} onClick={generateDynamicQuizPreview}>
+                  {generatingQuiz ? "Generating..." : "Generate diagnostic questions"}
                 </Button>
-              </div>
-            </Card>
-          </div>
+              }
+            />
+          )
         ) : (
-          <div className="max-w-3xl mx-auto space-y-6">
+          <div className="space-y-4">
             <Card className="space-y-6">
-            {/* Header: Progress, topic, difficulty */}
-            <div className="space-y-3 pb-4 border-b border-brandBorder">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-mono font-medium text-accent">
-                  Question {currentIndex + 1} of {questions.length}
-                </span>
-                <span className="font-mono text-brandText-muted text-[11px] uppercase tracking-wider">
-                  {activeQuestion?.question_type === "mcq" ? "Multiple choice" : "Short answer"}
-                </span>
-              </div>
+              {/* Question Header & Progress */}
+              <div className="space-y-3 pb-4 border-b border-brandBorder">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-medium text-accent tabular-nums">
+                    Question {currentIndex + 1} of {questions.length}
+                  </span>
+                  <span className="text-brandText-muted">
+                    {activeQuestion?.question_type === "mcq" ? "Multiple choice" : "Short answer"}
+                  </span>
+                </div>
 
-              {/* Progress bar */}
-              <div className="h-1.5 w-full bg-surface-muted rounded-full overflow-hidden">
-                <div
-                  className="h-full bg-accent transition-all duration-300"
-                  style={{
-                    width: `${((currentIndex + 1) / questions.length) * 100}%`,
-                  }}
+                <ProgressBar
+                  value={currentIndex + 1}
+                  max={questions.length}
+                  label={`Question ${currentIndex + 1} of ${questions.length}`}
                 />
+
+                <div className="flex items-center gap-2 text-xs text-brandText-secondary pt-0.5">
+                  <BookOpen className="h-3.5 w-3.5 text-brandText-muted shrink-0" strokeWidth={1.6} />
+                  <span className="font-medium text-brandText-primary">{topicTitle}</span>
+                </div>
               </div>
 
-              <div className="flex items-center gap-2 pt-1 text-xs text-brandText-secondary">
-                <BookOpen className="h-3.5 w-3.5 text-accent" />
-                <span className="font-medium text-brandText-primary">{topicTitle}</span>
-              </div>
-            </div>
+              {/* Question Prompt */}
+              <h2 className="text-base sm:text-lg font-medium leading-relaxed text-brandText-primary">
+                {activeQuestion?.question_text}
+              </h2>
 
-            {/* Question prompt */}
-            <h2 className="text-base sm:text-lg font-medium leading-relaxed text-brandText-primary">
-              {activeQuestion?.question_text}
-            </h2>
-
-            {/* Answer inputs */}
-            <div className="space-y-3">
-              {activeQuestion?.question_type === "mcq" && activeQuestion.options ? (
-                activeQuestion.options.map((opt) => {
-                  const isSelected = responses[activeQuestion.id] === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() =>
-                        setResponses((prev) => ({ ...prev, [activeQuestion.id]: opt.id }))
-                      }
-                      className={cn(
-                        "w-full flex items-start gap-3.5 rounded-control border p-3.5 text-left text-xs transition-colors",
-                        isSelected
-                          ? "border-accent bg-accent-soft/30 ring-1 ring-accent text-brandText-primary"
-                          : "border-brandBorder bg-surface text-brandText-primary hover:border-brandBorder-strong hover:bg-surface-subtle"
-                      )}
-                    >
-                      <span
+              {/* Answer Options or Short Answer Field */}
+              <div className="space-y-2.5" role={activeQuestion?.question_type === "mcq" ? "radiogroup" : undefined}>
+                {activeQuestion?.question_type === "mcq" && activeQuestion.options ? (
+                  activeQuestion.options.map((opt) => {
+                    const isSelected = responses[activeQuestion.id] === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={isSelected}
+                        onClick={() =>
+                          setResponses((prev) => ({ ...prev, [activeQuestion.id]: opt.id }))
+                        }
                         className={cn(
-                          "mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border text-xs font-mono font-semibold transition-colors",
+                          "w-full flex items-start gap-3.5 rounded-card border p-4 text-left text-sm transition-colors",
+                          isSelected
+                            ? "border-accent bg-accent-soft/60 text-brandText-primary ring-1 ring-accent"
+                            : "border-brandBorder bg-surface text-brandText-primary hover:bg-surface-subtle hover:border-brandBorder-strong"
+                        )}
+                      >
+                        <span
+                          className={cn(
+                            "mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border text-xs font-medium",
+                            isSelected
+                              ? "border-accent bg-accent text-white"
+                              : "border-brandBorder-strong bg-surface text-brandText-secondary"
+                          )}
+                        >
+                          {opt.id}
+                        </span>
+                        <span className="leading-relaxed">{opt.text}</span>
+                      </button>
+                    );
+                  })
+                ) : activeQuestion ? (
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="short-answer-input"
+                      className="block text-xs font-medium text-brandText-primary"
+                    >
+                      Your answer
+                    </label>
+                    <textarea
+                      id="short-answer-input"
+                      value={responses[activeQuestion.id] || ""}
+                      onChange={(e) =>
+                        setResponses((prev) => ({ ...prev, [activeQuestion.id]: e.target.value }))
+                      }
+                      rows={5}
+                      placeholder="Explain the concept in your own words. Responses are graded against key points from your course material."
+                      className="w-full rounded-card border border-brandBorder bg-surface p-3.5 text-sm text-brandText-primary placeholder:text-brandText-muted focus:border-accent focus:outline-none leading-relaxed"
+                    />
+                  </div>
+                ) : null}
+              </div>
+
+              {/* Decoupled Confidence Capture */}
+              <div className="rounded-card border border-brandBorder bg-surface-subtle/60 p-4 space-y-3">
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-2 text-sm font-medium text-brandText-primary">
+                    <Brain className="h-4 w-4 text-accent" strokeWidth={1.6} />
+                    <span>Rate your confidence before seeing the result</span>
+                  </div>
+                  <p className="text-xs text-brandText-secondary">
+                    Separating certainty from correctness highlights high-confidence mistakes.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2" role="radiogroup" aria-label="Confidence level">
+                  {CONFIDENCE_OPTIONS.map((c) => {
+                    const isSelected = activeConfidence === c.id;
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={isSelected}
+                        onClick={() =>
+                          activeQuestion &&
+                          setConfidence((prev) => ({ ...prev, [activeQuestion.id]: c.id }))
+                        }
+                        className={cn(
+                          "px-3.5 py-2.5 rounded-control border text-left transition-colors",
                           isSelected
                             ? "border-accent bg-accent text-white"
-                            : "border-brandBorder-strong bg-surface text-brandText-secondary"
+                            : "border-brandBorder bg-surface text-brandText-primary hover:bg-surface-subtle hover:border-brandBorder-strong"
                         )}
                       >
-                        {opt.id}
-                      </span>
-                      <span className="leading-relaxed mt-0.5">{opt.text}</span>
-                    </button>
-                  );
-                })
-              ) : activeQuestion ? (
-                <div className="space-y-1.5">
-                  <label htmlFor="short-answer-input" className="text-xs font-medium text-brandText-secondary">
-                    Your explanation:
-                  </label>
-                  <textarea
-                    id="short-answer-input"
-                    value={responses[activeQuestion.id] || ""}
-                    onChange={(e) =>
-                      setResponses((prev) => ({ ...prev, [activeQuestion.id]: e.target.value }))
-                    }
-                    rows={5}
-                    placeholder="Explain the concept in your own words. The grading engine evaluates conceptual coverage against the course rubric, not exact verbatim phrasing."
-                    className="w-full rounded-control border border-brandBorder bg-surface p-3 text-xs text-brandText-primary placeholder-brandText-muted focus:border-accent focus:ring-1 focus:ring-accent focus:outline-none transition leading-relaxed font-sans"
-                  />
+                        <div className="text-xs font-medium">{c.label}</div>
+                        <div className={cn("text-[11px] mt-0.5", isSelected ? "text-white/85" : "text-brandText-muted")}>
+                          {c.description}
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
-              ) : null}
-            </div>
-
-            {/* Confidence capture widget */}
-            <div className="rounded-card border border-brandBorder bg-surface-subtle p-4 space-y-2.5">
-              <div className="flex items-center gap-2 text-xs font-medium text-brandText-primary">
-                <Brain className="h-4 w-4 text-accent" />
-                <span>Rate your confidence before seeing the result</span>
               </div>
-              <p className="text-[11px] text-brandText-muted leading-relaxed">
-                Rating your confidence helps detect blind spots (high confidence, wrong answer) and calibration needs.
-              </p>
 
-              <div className="pt-1 grid grid-cols-1 sm:grid-cols-3 gap-2">
-                {CONFIDENCE_OPTIONS.map((c) => {
-                  const isSelected = activeConfidence === c.id;
-                  return (
-                    <button
-                      key={c.id}
-                      type="button"
-                      onClick={() =>
-                        activeQuestion &&
-                        setConfidence((prev) => ({ ...prev, [activeQuestion.id]: c.id }))
-                      }
-                      className={cn(
-                        "p-2.5 rounded-control border text-left transition-colors",
-                        isSelected
-                          ? "border-accent bg-accent text-white font-medium shadow-xs"
-                          : "border-brandBorder bg-surface text-brandText-secondary hover:border-brandBorder-strong"
-                      )}
-                    >
-                      <div className="text-xs font-semibold">{c.label}</div>
-                      <div
-                        className={cn(
-                          "text-[10px] mt-0.5",
-                          isSelected ? "text-white/80" : "text-brandText-muted"
-                        )}
-                      >
-                        {c.description}
-                      </div>
-                    </button>
-                  );
-                })}
+              {/* Stepper Controls */}
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-brandBorder pt-4">
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="md"
+                  disabled={currentIndex === 0}
+                  onClick={() => setCurrentIndex((i) => Math.max(0, i - 1))}
+                >
+                  Previous
+                </Button>
+
+                <span className="text-xs text-brandText-muted tabular-nums">
+                  {answeredCount} of {questions.length} ready
+                </span>
+
+                {currentIndex < questions.length - 1 ? (
+                  <Button
+                    type="button"
+                    variant="primary"
+                    size="md"
+                    onClick={() => setCurrentIndex((i) => Math.min(questions.length - 1, i + 1))}
+                  >
+                    <span>Next question</span>
+                    <ChevronRight className="h-4 w-4" strokeWidth={1.6} />
+                  </Button>
+                ) : (
+                  <Button
+                    type="button"
+                    variant="primary"
+                    size="md"
+                    onClick={() => submit(false)}
+                    disabled={loading || !allAnswered}
+                  >
+                    <span>{loading ? "Evaluating..." : "Submit assessment"}</span>
+                  </Button>
+                )}
               </div>
-            </div>
+            </Card>
 
-            {error && (
-              <div className="p-3 rounded-control bg-[#FDF0EE] border border-[#F2C9BE] text-[#B84A39] text-xs flex items-center gap-2">
-                <AlertTriangle className="h-4 w-4 shrink-0" />
-                <span>{error}</span>
-              </div>
-            )}
-
-            {/* Stepper Controls */}
-            <div className="flex items-center justify-between gap-3 border-t border-brandBorder pt-4">
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={currentIndex === 0}
-                onClick={() => setCurrentIndex((i) => Math.max(0, i - 1))}
+            {/* Quiet disclosure */}
+            <div className="rounded-card border border-brandBorder bg-surface px-4 py-3">
+              <button
+                type="button"
+                aria-expanded={showHowItWorks}
+                onClick={() => setShowHowItWorks((prev) => !prev)}
+                className="w-full flex items-center justify-between text-xs text-brandText-secondary hover:text-brandText-primary"
               >
-                Previous
-              </Button>
-
-              <span className="text-[11px] font-mono text-brandText-muted">
-                {answeredCount} of {questions.length} answered
-              </span>
-
-              {currentIndex < questions.length - 1 ? (
-                <Button
-                  variant="primary"
-                  size="sm"
-                  onClick={() => setCurrentIndex((i) => Math.min(questions.length - 1, i + 1))}
-                >
-                  <span>Next question</span>
-                  <ChevronRight className="h-3.5 w-3.5" />
-                </Button>
-              ) : (
-                <Button
-                  variant="primary"
-                  size="sm"
-                  onClick={submit}
-                  disabled={loading || !allAnswered}
-                >
-                  <span>{loading ? "Evaluating answers..." : "Submit assessment"}</span>
-                  <Target className="h-3.5 w-3.5" />
-                </Button>
+                <span className="inline-flex items-center gap-1.5 font-medium">
+                  <HelpCircle className="h-3.5 w-3.5 text-brandText-muted" strokeWidth={1.6} />
+                  How this assessment works
+                </span>
+                <span>{showHowItWorks ? "Hide" : "Show"}</span>
+              </button>
+              {showHowItWorks && (
+                <div className="mt-3 pt-3 border-t border-brandBorder text-xs text-brandText-secondary space-y-1.5 leading-relaxed">
+                  <p>Answer keys and grading rubrics remain on the server until you submit all responses and confidence ratings.</p>
+                  <p>Multiple-choice items are graded deterministically. Short answers are evaluated against weighted rubric points from your indexed notes.</p>
+                </div>
               )}
             </div>
-          </Card>
-
-          {/* Supporting information disclosure */}
-          <div className="border border-brandBorder rounded-card bg-surface p-4">
-            <button
-              type="button"
-              onClick={() => setShowHowItWorks(!showHowItWorks)}
-              className="w-full flex items-center justify-between text-xs font-medium text-brandText-secondary hover:text-brandText-primary text-left"
-            >
-              <span className="flex items-center gap-1.5">
-                <HelpCircle className="h-3.5 w-3.5 text-accent" />
-                <span>How this assessment works</span>
-              </span>
-              <span className="text-brandText-muted text-[11px] font-mono">
-                {showHowItWorks ? "Hide details" : "Show details"}
-              </span>
-            </button>
-
-            {showHowItWorks && (
-              <div className="mt-3 pt-3 border-t border-brandBorder text-xs text-brandText-secondary space-y-2">
-                <p>
-                  <strong>Zero-Leak Architecture:</strong> Answer keys and rubric standards remain server-side until you submit your answers and confidence ratings.
-                </p>
-                <p>
-                  <strong>Evidence Grounding:</strong> Questions and rubrics are directly anchored to verified excerpts from your uploaded course syllabus and notes.
-                </p>
-                <p>
-                  <strong>Bayesian Calibration:</strong> Results update your mastery distribution and automatically prioritize corresponding micro-tasks in your revision plan.
-                </p>
-              </div>
-            )}
           </div>
-        </div>
         )
       ) : (
-        /* =========================================================================
-            EVALUATION RESULT SCREEN
-            ========================================================================= */
-        <div className="max-w-3xl mx-auto space-y-6">
-          {/* Summary metrics row */}
+        /* Evaluation Results */
+        <div className="space-y-6">
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <Card>
-              <span className="text-xs uppercase tracking-wider text-brandText-muted font-mono">
-                Overall score
-              </span>
-              <div className="mt-2 flex items-baseline gap-2">
-                <span className="text-3xl font-semibold text-brandText-primary font-mono">
+            <Card className="p-5">
+              <p className="text-xs text-brandText-muted">Score</p>
+              <div className="mt-1.5 flex items-baseline gap-2 tabular-nums">
+                <span className="text-3xl font-medium text-brandText-primary">
                   {result.percentage.toFixed(0)}%
                 </span>
-                <span className="text-xs text-brandText-muted font-mono">
-                  ({result.totalScore.toFixed(1)} / {result.maxPossibleScore})
+                <span className="text-xs text-brandText-muted">
+                  {result.totalScore.toFixed(1)} of {result.maxPossibleScore}
                 </span>
               </div>
             </Card>
 
-            <Card>
-              <span className="text-xs uppercase tracking-wider text-brandText-muted font-mono">
-                Identified blind spots
-              </span>
-              <div className="mt-2 flex items-baseline gap-2">
+            <Card className="p-5">
+              <p className="text-xs text-brandText-muted">High-confidence mistakes</p>
+              <div className="mt-1.5 flex items-baseline gap-2 tabular-nums">
                 <span
                   className={cn(
-                    "text-3xl font-semibold font-mono",
-                    result.newBlindSpotsCount > 0 ? "text-[#B84A39]" : "text-accent"
+                    "text-3xl font-medium",
+                    result.newBlindSpotsCount > 0 ? "text-warm" : "text-status-success"
                   )}
                 >
                   {result.newBlindSpotsCount}
                 </span>
-                <span className="text-xs text-brandText-muted">high-confidence errors</span>
+                <span className="text-xs text-brandText-muted">flagged</span>
               </div>
             </Card>
 
-            <Card>
-              <span className="text-xs uppercase tracking-wider text-brandText-muted font-mono">
-                Plan calibration
-              </span>
-              <div className="mt-2 flex items-center gap-1.5 text-xs text-accent font-medium">
-                <Clock className="h-3.5 w-3.5" />
-                <span>{planMessage ? "Schedule updated" : "Plan verified"}</span>
-              </div>
-              <p className="mt-1 text-[11px] text-brandText-muted line-clamp-1">
-                {planMessage || "Prior Bayesian weights updated."}
+            <Card className="p-5">
+              <p className="text-xs text-brandText-muted">Study plan</p>
+              <p className="mt-2 text-sm font-medium text-brandText-primary">Updated</p>
+              <p className="text-xs text-brandText-secondary mt-0.5 leading-snug">
+                {planMessage || "Mastery scores updated across assessed topics."}
               </p>
             </Card>
           </div>
 
-          {/* Question-by-question review cards */}
           <div className="space-y-4">
             {result.answers.map((answer) => {
               const question =
@@ -1168,126 +1143,110 @@ function DiagnosticContent() {
               return (
                 <Card key={answer.questionId} className="space-y-4">
                   <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-brandBorder">
-                    <div className="flex items-start gap-3">
+                    <div className="flex items-start gap-2.5 min-w-0 flex-1">
                       {answer.isCorrect ? (
-                        <div className="p-1 rounded-full bg-status-successSoft text-status-success shrink-0 mt-0.5">
-                          <CheckCircle2 className="h-4 w-4" />
-                        </div>
+                        <CheckCircle2 className="h-5 w-5 text-status-success shrink-0 mt-0.5" strokeWidth={1.75} />
                       ) : (
-                        <div className="p-1 rounded-full bg-[#FDF0EE] text-[#B84A39] shrink-0 mt-0.5">
-                          <XCircle className="h-4 w-4" />
-                        </div>
+                        <XCircle className="h-5 w-5 text-status-danger shrink-0 mt-0.5" strokeWidth={1.75} />
                       )}
-                      <div>
-                        <span className="text-xs font-mono text-accent font-medium">
-                          {answerTopic?.title || "Topic"}
-                        </span>
-                        <h4 className="mt-0.5 text-sm font-medium text-brandText-primary leading-relaxed">
+                      <div className="min-w-0">
+                        <p className="text-xs text-accent font-medium">{answerTopic?.title || "Topic"}</p>
+                        <h3 className="mt-0.5 text-sm font-medium text-brandText-primary leading-relaxed">
                           {question?.question_text}
-                        </h4>
+                        </h3>
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2">
-                      {answer.isBlindSpot && (
-                        <span className="inline-flex items-center gap-1 rounded-full border border-[#E8CFC4] bg-[#FAF2EE] px-2.5 py-0.5 text-[10px] font-mono font-medium text-[#85553F]">
-                          <AlertTriangle className="h-3 w-3" /> Blind spot
-                        </span>
-                      )}
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {answer.isBlindSpot && <StatusBadge variant="warm" label="High-confidence mistake" />}
                       {answer.isUncertainSuccess && (
-                        <span className="inline-flex items-center gap-1 rounded-full border border-brandBorder bg-surface-subtle px-2.5 py-0.5 text-[10px] font-mono text-brandText-secondary">
-                          Underconfident correct
-                        </span>
+                        <StatusBadge variant="info" label="Low-confidence correct" />
                       )}
-                      <span className="rounded-control bg-surface-subtle border border-brandBorder px-2 py-0.5 font-mono text-xs text-brandText-primary font-medium">
-                        {(answer.score * 100).toFixed(0)}%
+                      <span className="text-xs font-medium tabular-nums px-2 py-0.5 rounded bg-surface-subtle border border-brandBorder">
+                        {Math.round(answer.score * 100)}%
                       </span>
                     </div>
                   </div>
 
                   <div className="grid sm:grid-cols-2 gap-3 text-xs">
-                    <div className="rounded-control border border-brandBorder bg-surface-subtle p-3 space-y-1">
-                      <span className="text-brandText-muted text-[10px] uppercase font-mono tracking-wider block">
-                        Your answer:
-                      </span>
-                      <p className="text-brandText-primary">
+                    <div className="rounded-control border border-brandBorder bg-surface-subtle/60 p-3 space-y-1">
+                      <p className="font-medium text-brandText-muted">Your answer ({answer.confidence} confidence)</p>
+                      <p className="text-brandText-primary leading-relaxed">
                         {responses[answer.questionId] || "(No response)"}
                       </p>
                     </div>
-
-                    <div className="rounded-control border border-brandBorder bg-surface-subtle p-3 space-y-1">
-                      <span className="text-accent text-[10px] uppercase font-mono tracking-wider block">
-                        Reference key:
-                      </span>
-                      <p className="text-brandText-primary">{answer.correctAnswer}</p>
+                    <div className="rounded-control border border-brandBorder bg-surface-subtle/60 p-3 space-y-1">
+                      <p className="font-medium text-accent">Reference answer</p>
+                      <p className="text-brandText-primary leading-relaxed">{answer.correctAnswer}</p>
                     </div>
                   </div>
 
                   {answer.rubricEvaluation && answer.rubricEvaluation.length > 0 && (
-                    <div className="space-y-1.5 pt-1">
+                    <div className="space-y-1.5">
                       {answer.rubricEvaluation.map((r) => (
                         <div
                           key={r.keypoint}
-                          className="flex items-start justify-between gap-3 rounded-control border border-brandBorder bg-surface p-2.5 text-xs"
+                          className="flex items-start justify-between gap-3 rounded-control border border-brandBorder p-2.5 text-xs"
                         >
-                          <div>
-                            <span className="font-medium text-brandText-primary block">{r.keypoint}</span>
-                            <p className="mt-0.5 text-brandText-secondary text-[11px]">{r.rationale}</p>
+                          <div className="space-y-0.5">
+                            <p className="font-medium text-brandText-primary">{r.keypoint}</p>
+                            <p className="text-brandText-secondary">{r.rationale}</p>
                           </div>
-                          <span
-                            className={cn(
-                              "shrink-0 rounded px-2 py-0.5 font-mono text-[10px] font-medium",
+                          <StatusBadge
+                            variant={
                               r.status === "met"
-                                ? "bg-accent-soft text-accent"
+                                ? "success"
                                 : r.status === "partially_met"
-                                ? "bg-[#FEF5E7] text-[#C27803]"
-                                : "bg-[#FDF0EE] text-[#B84A39]"
-                            )}
-                          >
-                            {r.status.replace("_", " ")}
-                          </span>
+                                ? "warning"
+                                : "danger"
+                            }
+                            label={r.status.replace(/_/g, " ")}
+                          />
                         </div>
                       ))}
                     </div>
                   )}
 
-                  <p className="p-3 rounded-control border border-brandBorder bg-surface text-xs leading-relaxed text-brandText-secondary">
-                    {answer.feedback}
-                  </p>
+                  <p className="text-xs leading-relaxed text-brandText-secondary">{answer.feedback}</p>
 
-                  <div className="pt-1">
-                    <CitationBadge
-                      documentName={answer.citation.documentName}
-                      pageStart={answer.citation.pageStart}
-                      pageEnd={answer.citation.pageEnd}
-                      sectionHeading={answer.citation.sectionHeading}
-                      quote={answer.citation.quote}
-                      isQuoteVerified={answer.citation.isQuoteVerified}
-                    />
+                  <CitationBadge
+                    documentName={answer.citation.documentName}
+                    pageStart={answer.citation.pageStart}
+                    pageEnd={answer.citation.pageEnd}
+                    sectionHeading={answer.citation.sectionHeading}
+                    quote={answer.citation.quote}
+                    isQuoteVerified={answer.citation.isQuoteVerified}
+                  />
+
+                  <div className="flex justify-end">
+                    <Button
+                      variant="quiet"
+                      size="sm"
+                      onClick={() => openCopilot({ id: answer.topicId, title: answerTopic?.title })}
+                    >
+                      <MessageSquare className="h-3.5 w-3.5" strokeWidth={1.6} />
+                      <span>Ask assistant about this question</span>
+                    </Button>
                   </div>
                 </Card>
               );
             })}
           </div>
 
-          {/* Bottom navigation bar */}
-          <div className="flex flex-col sm:flex-row items-center justify-between gap-3 p-4 rounded-card border border-brandBorder bg-surface">
+          <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2">
             <Button variant="secondary" onClick={reset}>
-              <RotateCcw className="h-3.5 w-3.5" />
+              <RotateCcw className="h-4 w-4" strokeWidth={1.6} />
               <span>Take another assessment</span>
             </Button>
 
             <div className="flex items-center gap-2">
               <Link href="/gap-report">
-                <Button variant="secondary">
-                  <span>View Gap Report</span>
-                  <ArrowRight className="h-3.5 w-3.5" />
-                </Button>
+                <Button variant="secondary">View learning gaps</Button>
               </Link>
               <Link href="/planner">
                 <Button variant="primary">
                   <span>Open study plan</span>
-                  <ArrowRight className="h-3.5 w-3.5" />
+                  <ArrowRight className="h-4 w-4" strokeWidth={1.6} />
                 </Button>
               </Link>
             </div>
@@ -1295,80 +1254,64 @@ function DiagnosticContent() {
         </div>
       )}
 
-      {/* Dynamic AI Generator Preview Modal */}
+      {/* Custom Generated Questions Modal */}
       {showGeneratorModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-xs p-4">
-          <div className="w-full max-w-2xl max-h-[85vh] overflow-y-auto rounded-card border border-brandBorder bg-surface p-6 shadow-xl space-y-4">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-brandText-primary/30 backdrop-blur-[1px] p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="generated-preview-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowGeneratorModal(false);
+          }}
+        >
+          <div className="w-full max-w-2xl max-h-[85vh] overflow-y-auto rounded-panel border border-brandBorder bg-surface p-6 shadow-dialog space-y-4">
             <div className="flex items-center justify-between border-b border-brandBorder pb-3">
-              <div className="flex items-center gap-2">
-                <Sparkles className="h-4 w-4 text-accent" />
-                <h3 className="text-sm font-semibold text-brandText-primary">
-                  AI Question Generator Telemetry
-                </h3>
-              </div>
+              <h2 id="generated-preview-title" className="text-base font-medium text-brandText-primary">
+                Preview generated questions
+              </h2>
               <button
                 type="button"
                 onClick={() => setShowGeneratorModal(false)}
-                className="rounded-control p-1 text-brandText-muted hover:text-brandText-primary transition"
-                aria-label="Close generator modal"
+                aria-label="Close generated questions preview"
+                className="h-8 w-8 flex items-center justify-center rounded-control text-brandText-muted hover:bg-surface-subtle"
               >
-                <X className="h-4 w-4" />
+                <X className="h-4 w-4" strokeWidth={1.6} />
               </button>
             </div>
 
-            <div className="rounded-control border border-brandBorder bg-surface-subtle p-3 text-xs text-brandText-secondary flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <ShieldCheck className="h-4 w-4 text-accent shrink-0" />
-                <span>
-                  Generated via <code className="font-mono text-accent">/api/quiz/generate</code> grounded in indexed course chunks.
-                </span>
-              </div>
-              <span className="rounded px-2 py-0.5 text-[10px] font-mono text-accent bg-accent-soft border border-[#C8D6DE] shrink-0">
-                Zero-Leak Projection
-              </span>
-            </div>
+            <p className="text-xs text-brandText-secondary">
+              Answer keys remain hidden on the server until you submit the assessment.
+            </p>
 
-            <div className="space-y-3 text-left">
+            <div className="space-y-3">
               {generatedQuestions && generatedQuestions.length > 0 ? (
                 generatedQuestions.map((q, idx) => (
                   <div
                     key={q.id || idx}
-                    className="rounded-control border border-brandBorder bg-surface-subtle p-4 space-y-2"
+                    className="rounded-card border border-brandBorder bg-surface-subtle/50 p-4 space-y-2 text-xs"
                   >
-                    <div className="flex items-center justify-between text-xs text-brandText-secondary">
-                      <span className="font-mono text-accent">
-                        Question {idx + 1} • {q.topicTitle || "Operating Systems"}
+                    <div className="flex items-center justify-between gap-2 text-brandText-muted">
+                      <span className="font-medium text-accent">
+                        Question {idx + 1} · {q.topicTitle || "Course topic"}
                       </span>
-                      <span className="rounded bg-surface border border-brandBorder px-2 py-0.5 text-[10px] font-mono uppercase text-brandText-muted">
-                        {q.questionType} • Difficulty {q.difficulty || 2}
+                      <span className="tabular-nums">
+                        {q.questionType === "mcq" ? "Multiple choice" : "Short answer"}
                       </span>
                     </div>
-                    <p className="text-xs font-medium text-brandText-primary leading-relaxed">
+                    <p className="text-sm font-medium text-brandText-primary leading-relaxed">
                       {q.questionText}
                     </p>
-                    {q.options && Array.isArray(q.options) && (
-                      <div className="space-y-1.5 pt-1">
-                        {q.options.map((opt: any) => (
-                          <div
-                            key={opt.id}
-                            className="rounded-control border border-brandBorder bg-surface px-3 py-1.5 text-xs text-brandText-secondary flex items-center gap-2"
-                          >
-                            <span className="font-mono font-medium text-accent">{opt.id}.</span>
-                            <span>{opt.text}</span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
                   </div>
                 ))
               ) : (
-                <p className="text-xs text-brandText-muted py-4 text-center">No questions generated.</p>
+                <p className="text-xs text-brandText-muted py-6 text-center">No questions generated.</p>
               )}
             </div>
 
-            <div className="pt-2 flex items-center justify-between gap-3">
+            <div className="pt-3 border-t border-brandBorder flex items-center justify-between gap-3">
               <Button variant="secondary" size="sm" onClick={() => setShowGeneratorModal(false)}>
-                Close Preview
+                Close
               </Button>
               {generatedQuestions && generatedQuestions.length > 0 && (
                 <Button
@@ -1387,8 +1330,8 @@ function DiagnosticContent() {
                     setShowGeneratorModal(false);
                   }}
                 >
-                  <span>Start this diagnostic quiz</span>
-                  <ArrowRight className="h-4 w-4" />
+                  <span>Start this assessment</span>
+                  <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.6} />
                 </Button>
               )}
             </div>
@@ -1403,7 +1346,7 @@ export default function DiagnosticPage() {
   return (
     <Suspense
       fallback={
-        <div className="max-w-5xl mx-auto py-12 text-center text-xs text-brandText-muted">
+        <div className="max-w-4xl mx-auto py-12 text-center text-sm text-brandText-muted">
           Loading diagnostic lab...
         </div>
       }
