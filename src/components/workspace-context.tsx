@@ -1173,6 +1173,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     setCompletedTaskIds([]);
     setRetestedTopicScores({});
     setStoredAssessmentResults([]);
+    setStoredAnswerHistory([]);
 
     saveState({
       isLoggedIn: true,
@@ -1188,6 +1189,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       completedTasks: [],
       retestedTopicScores: {},
       storedAssessmentResults: [],
+      storedAnswerHistory: [],
     });
     return created;
   };
@@ -1258,6 +1260,10 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     setRevisionSchedule(nextSchedule);
     setDailyMinutesState(nextMinutes);
     setCompletedTaskIds(nextCompleted);
+    // Recorded answers belong to one course: never merge them into the next one.
+    setRetestedTopicScores({});
+    setStoredAssessmentResults([]);
+    setStoredAnswerHistory([]);
 
     saveState({
       isLoggedIn: true,
@@ -1270,6 +1276,9 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       revisionSchedule: nextSchedule,
       dailyMinutes: nextMinutes,
       completedTasks: nextCompleted,
+      retestedTopicScores: {},
+      storedAssessmentResults: [],
+      storedAnswerHistory: [],
     });
 
     // Hydrate full workspace data from live Supabase
