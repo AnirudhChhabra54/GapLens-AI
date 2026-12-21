@@ -33,6 +33,7 @@ import { generateRevisionPlan, updatePlanAfterRetest } from "@/lib/algorithms/sc
 import { mergeAssessmentIntoGapReport } from "@/lib/algorithms/gap-report-update";
 import { supabase } from "@/lib/supabase/client";
 import { readJsonResponse } from "@/lib/http";
+import { flushStudyHubBeforeSignOut } from "@/lib/study-hub/sign-out";
 
 export interface CopilotTopicContext {
   id?: string;
@@ -834,6 +835,15 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   };
 
   const logout = async () => {
+    // Upload Study Hub progress while the session is still valid; local copies
+    // are removed only once the server confirmed it has them.
+    if (isLoggedIn && !isDemo && profile?.id && profile.id !== DEMO_PROFILE.id) {
+      try {
+        await flushStudyHubBeforeSignOut(profile.id);
+      } catch {
+        // Never block sign-out; anything not uploaded stays on this device.
+      }
+    }
     try {
       await supabase.auth.signOut();
     } catch {
