@@ -141,6 +141,17 @@ export type TopicPrerequisiteRow = {
   created_at: string;
 }
 
+/** Study Hub cross-device sync document (migration 20261221000002). */
+export type StudyHubStateRow = {
+  id: string;
+  user_id: string;
+  workspace_id: string;
+  state: Record<string, unknown>;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+};
+
 export type PaperQuestionRow = {
   id: string;
   workspace_id: string;
@@ -376,6 +387,12 @@ export interface Database {
         Insert: Partial<TopicPrerequisiteRow> &
           Pick<TopicPrerequisiteRow, "workspace_id" | "topic_id" | "prerequisite_topic_id">;
         Update: Partial<TopicPrerequisiteRow>;
+        Relationships: [];
+      };
+      study_hub_states: {
+        Row: StudyHubStateRow;
+        Insert: Partial<StudyHubStateRow> & Pick<StudyHubStateRow, "user_id" | "workspace_id" | "state">;
+        Update: Partial<StudyHubStateRow>;
         Relationships: [];
       };
       paper_questions: {
