@@ -17,13 +17,16 @@ import {
   Settings,
   Plus,
   BookOpen,
+  Target,
 } from "lucide-react";
 import { useWorkspace } from "@/components/workspace-context";
 import { cn } from "@/lib/utils";
 import { CopilotDrawer } from "@/components/copilot-drawer";
+import { useFocusHeartbeat } from "@/hooks/use-focus-heartbeat";
 import { GapLensMark, InlineNotice, Button } from "@/components/ui/design-system";
 
 const NAV_ITEMS = [
+  { href: "/study", label: "Study hub", icon: Target },
   { href: "/dashboard", label: "Overview", icon: LayoutDashboard },
   { href: "/materials", label: "Course materials", icon: FolderGit2 },
   { href: "/diagnostic", label: "Diagnostic lab", icon: Stethoscope },
@@ -70,6 +73,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [newCourseOpen, setNewCourseOpen] = useState(false);
+  useFocusHeartbeat(isLoggedIn ? profile?.id : null, workspace?.id);
 
   const [newCourseTitle, setNewCourseTitle] = useState("");
   const [newCourseExamDate, setNewCourseExamDate] = useState("");
@@ -204,7 +208,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   return (
     <div className="min-h-screen flex bg-canvas text-brandText-primary">
       {/* 1. Desktop Left Sidebar */}
-      <aside className="hidden lg:flex w-[248px] flex-col fixed inset-y-0 z-30 border-r border-brandBorder bg-surface">
+      <aside className="hidden lg:flex print:!hidden w-[248px] flex-col fixed inset-y-0 z-30 border-r border-brandBorder bg-surface">
         <div className="h-[60px] px-5 flex items-center border-b border-brandBorder">
           <Link href="/dashboard" className="flex items-center gap-2.5">
             <GapLensMark size={24} />
@@ -313,8 +317,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       </aside>
 
       {/* 2. Main Content Area */}
-      <div className="flex-1 lg:pl-[248px] flex flex-col min-h-screen min-w-0">
-        <header className="sticky top-0 z-20 h-[60px] border-b border-brandBorder bg-canvas/95 backdrop-blur-sm px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-3">
+      <div className="flex-1 lg:pl-[248px] print:!pl-0 flex flex-col min-h-screen min-w-0">
+        <header className="print:hidden sticky top-0 z-20 h-[60px] border-b border-brandBorder bg-canvas/95 backdrop-blur-sm px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -382,7 +386,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
         </header>
 
-        <main className="flex-1 px-4 py-6 sm:px-6 sm:py-8 lg:px-8 max-w-[1320px] w-full mx-auto min-w-0">
+        <main className="flex-1 px-4 py-6 sm:px-6 sm:py-8 lg:px-8 print:p-0 max-w-[1320px] print:max-w-none w-full mx-auto min-w-0">
           {children}
         </main>
       </div>

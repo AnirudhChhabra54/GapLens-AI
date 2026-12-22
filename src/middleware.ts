@@ -27,7 +27,8 @@ export async function middleware(request: NextRequest) {
     pathname.startsWith("/materials") ||
     pathname.startsWith("/diagnostic") ||
     pathname.startsWith("/gap-report") ||
-    pathname.startsWith("/planner");
+    pathname.startsWith("/planner") ||
+    pathname.startsWith("/study");
 
   const isDemo = request.cookies.get("gaplens_demo_session")?.value === "true";
 
