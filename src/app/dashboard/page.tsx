@@ -1,484 +1,470 @@
 "use client";
 
 // ==============================================================================
-// GapLens AI — Screen 2: Academic Intelligence Dashboard & Readiness Overview
-// File: src/app/dashboard/page.tsx
-// Redesigned: Light-first editorial palette (warm ivory #F7F5F0, warm surface #FFFEFC,
-// slate-blue #4C6477, warm clay #85553F, charcoal text #252A2E).
+// GapLens AI — Screen 2: Course Overview Dashboard
+// Warm editorial layout with mathematically consistent counts sourced from
+// gapReport.topics, real exam date handling, and zero greeting slop.
 // ==============================================================================
 
-import React from "react";
+import React, { useMemo } from "react";
 import Link from "next/link";
 import {
-  Clock,
-  ArrowRight,
-  TrendingUp,
-  CheckCircle2,
-  Calendar,
-  Layers,
-  Stethoscope,
-  BarChart3,
-  FolderGit2,
-  CalendarCheck2,
-  Play,
   AlertTriangle,
+  ArrowRight,
+  BarChart3,
+  Calendar,
+  CalendarCheck2,
+  CheckCircle2,
   ChevronRight,
-  BookOpen,
+  FolderGit2,
+  Stethoscope,
+  Target,
 } from "lucide-react";
 import { useWorkspace } from "@/components/workspace-context";
 import { RadialProgress } from "@/components/radial-progress";
-import { Card, PageHeader, StatusBadge, Button } from "@/components/ui/design-system";
+import { Button, Card, EmptyState, PageHeader, ProgressBar } from "@/components/ui/design-system";
+import { cn } from "@/lib/utils";
+import { OnboardingChecklist } from "@/components/onboarding-checklist";
+import { LearningTimeline } from "@/components/learning-timeline";
+import { useStudyHubSnapshot } from "@/hooks/use-study-hub-snapshot";
+import { buildJourney, buildLearningTimeline } from "@/lib/learning-journey";
+import { openCourseSettings } from "@/lib/ui-events";
+
+function resolveExamDatePill(examDate: string | null | undefined, isDemo: boolean): {
+  label: string;
+  isMuted: boolean;
+} {
+  if (!examDate) {
+    return {
+      label: isDemo ? "Sample course · 14-day window" : "Exam date not set",
+      isMuted: !isDemo,
+    };
+  }
+  const parsed = new Date(`${examDate}T00:00:00`);
+  if (Number.isNaN(parsed.getTime())) {
+    return { label: "Exam date not set", isMuted: true };
+  }
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const diffDays = Math.ceil((parsed.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
+  if (diffDays < 0) {
+    return isDemo
+      ? { label: "Sample course · 14-day window", isMuted: true }
+      : { label: `Exam date passed (${examDate})`, isMuted: true };
+  }
+  const formatted = parsed.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+  return {
+    label: diffDays === 0 ? `Exam today (${formatted})` : `Exam ${formatted} · ${diffDays} days left`,
+    isMuted: false,
+  };
+}
 
 export default function DashboardPage() {
   const {
     workspace,
-    profile,
     gapReport,
     topics,
     revisionSchedule,
     completedTaskIds,
     toggleTaskCompletion,
     isDemo,
+    profile,
+    documents,
+    storedAnswerHistory,
   } = useWorkspace();
 
+  const studyHub = useStudyHubSnapshot(profile?.id, workspace?.id);
+  const timeline = useMemo(
+    () => buildLearningTimeline(gapReport.answerHistory, storedAnswerHistory),
+    [gapReport.answerHistory, storedAnswerHistory]
+  );
+  const journey = useMemo(() => {
+    const tasks = (revisionSchedule?.days ?? []).flatMap((d) => d.tasks ?? []);
+    return buildJourney({
+      examDate: workspace?.exam_date,
+      documents: documents ?? [],
+      topics,
+      answerCount: timeline.totalAnswers,
+      assessedTopicCount: timeline.topicsPractised,
+      planTaskCount: tasks.length,
+      completedTaskCount: tasks.filter((t) => t.status === "completed" || completedTaskIds.includes(t.id)).length,
+      focusMinutes: studyHub.focusMinutes,
+      cardsReviewed: studyHub.cardsReviewed,
+    });
+  }, [workspace?.exam_date, documents, topics, timeline, revisionSchedule, completedTaskIds, studyHub]);
+  const setupIncomplete = journey.completed < journey.total && journey.next !== null;
+
   const readiness = gapReport.readiness;
-  const daysRemaining =
-    gapReport.daysRemaining ??
-    (workspace?.exam_date
-      ? Math.max(0, Math.ceil((new Date(workspace.exam_date).getTime() - Date.now()) / (1000 * 60 * 60 * 24)))
-      : isDemo
-      ? 12
-      : null);
+  const examPill = resolveExamDatePill(workspace?.exam_date, isDemo);
 
-  // Compute status counts from topics
-  const counts = { weak: 0, medium: 0, strong: 0, unassessed: 0 };
-  for (const t of topics) {
-    const classification = (t.classification as keyof typeof counts) || "unassessed";
-    if (counts[classification] !== undefined) {
-      counts[classification]++;
-    } else {
-      counts.unassessed++;
+  // Compute counts consistently from gapReport.topics (falling back to topics)
+  const counts = useMemo(() => {
+    const result = { strong: 0, medium: 0, weak: 0, unassessed: 0 };
+    const source = gapReport.topics.length > 0 ? gapReport.topics : topics;
+    for (const item of source) {
+      const cls = (item as any).classification as keyof typeof result;
+      if (cls && cls in result) {
+        result[cls] += 1;
+      } else {
+        result.unassessed += 1;
+      }
     }
-  }
+    return result;
+  }, [gapReport.topics, topics]);
 
-  // Day 1 tasks preview
+  const totalTopicCount =
+    readiness.totalTopicsCount || counts.strong + counts.medium + counts.weak + counts.unassessed;
+
+  const totalRecordedAttempts = useMemo(() => {
+    const source = gapReport.topics.length > 0 ? gapReport.topics : topics;
+    return source.reduce((sum, item) => sum + ((item as any).totalAttempts ?? (item as any).total_attempts ?? 0), 0);
+  }, [gapReport.topics, topics]);
+
+  const priorityTopics = useMemo(() => {
+    const source = gapReport.topics.length > 0 ? gapReport.topics : [];
+    return source
+      .filter((t) => t.classification === "weak" || t.classification === "medium")
+      .sort((a, b) => a.masteryScore - b.masteryScore)
+      .slice(0, 3);
+  }, [gapReport.topics]);
+
+  const primaryBlindSpot = gapReport.blindSpots?.items?.[0] ?? null;
   const day1Tasks = revisionSchedule?.days?.[0]?.tasks || [];
 
   return (
-    <div className="space-y-8 max-w-7xl mx-auto">
-      {/* =========================================================================
-          FIRST ROW: COURSE CONTEXT & WELCOME
-          ========================================================================= */}
-      <div className="flex flex-col md:flex-row md:items-end justify-between gap-6 pb-6 border-b border-brandBorder">
-        <div className="space-y-2">
-          <div className="flex items-center gap-2 text-xs font-mono text-brandText-muted tracking-wide">
-            <span className="font-semibold text-accent">{isDemo ? "CS-301" : "Workspace"}</span>
-            <span>/</span>
-            <span>{workspace?.title || (isDemo ? "Operating Systems" : "My Course")}</span>
-          </div>
+    <div className="space-y-8">
+      {/* Page Header */}
+      <div className="pb-6 border-b border-brandBorder">
+        <PageHeader
+          title={workspace?.title || "Course overview"}
+          description={
+            isDemo
+              ? "Sample course workspace using synthetic Operating Systems (CS-301) records and verified textbook excerpts."
+              : "See your current preparation coverage, topics that need attention, and what to study next."
+          }
+          action={
+            setupIncomplete && journey.next?.action === "settings" ? (
+              <Button variant="primary" onClick={openCourseSettings}>
+                <span>{journey.next.cta}</span>
+                <ArrowRight className="h-4 w-4" strokeWidth={1.75} />
+              </Button>
+            ) : (
+              <Link href={setupIncomplete && journey.next ? journey.next.href : "/planner"}>
+                <Button variant="primary" tabIndex={-1}>
+                  <span>{setupIncomplete && journey.next ? journey.next.cta : "Continue studying"}</span>
+                  <ArrowRight className="h-4 w-4" strokeWidth={1.75} />
+                </Button>
+              </Link>
+            )
+          }
+        >
+          <div className="flex flex-wrap items-center gap-3 text-xs text-brandText-secondary">
+            <span
+              className={cn(
+                "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-control border tabular-nums",
+                examPill.isMuted
+                  ? "bg-surface-subtle border-brandBorder text-brandText-muted"
+                  : "bg-surface border-brandBorder text-brandText-secondary"
+              )}
+            >
+              <Calendar className="h-3.5 w-3.5 text-brandText-muted" strokeWidth={1.6} />
+              <span>{examPill.label}</span>
+            </span>
 
-          <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-brandText-primary">
-            Welcome back, {profile?.full_name?.split(" ")[0] || "Student"}
-          </h1>
-
-          <p className="text-sm text-brandText-secondary max-w-2xl">
-            Here is your verified academic preparation overview, calibrated against your course syllabus.
-          </p>
-        </div>
-
-        {/* Primary Action & Exam Context */}
-        <div className="flex items-center gap-3">
-          {workspace?.exam_date ? (
-            <div className="hidden sm:flex items-center gap-2.5 px-3.5 py-2 rounded-control bg-surface border border-brandBorder text-xs text-brandText-secondary">
-              <Clock className="h-4 w-4 text-accent" />
-              <span>
-                Final exam: <strong className="text-brandText-primary font-medium">{new Date(workspace.exam_date).toLocaleDateString()}</strong> ({daysRemaining} days left)
-              </span>
-            </div>
-          ) : isDemo ? (
-            <div className="hidden sm:flex items-center gap-2.5 px-3.5 py-2 rounded-control bg-surface border border-brandBorder text-xs text-brandText-secondary">
-              <Clock className="h-4 w-4 text-accent" />
-              <span>
-                Final exam: <strong className="text-brandText-primary font-medium">Dec 02, 2026</strong> ({daysRemaining} days left)
-              </span>
-            </div>
-          ) : null}
-
-          <Link href="/planner">
-            <Button variant="primary">
-              <span>Continue studying</span>
-              <ArrowRight className="h-4 w-4" />
-            </Button>
-          </Link>
-        </div>
-      </div>
-
-      {/* =========================================================================
-          PRIMARY OVERVIEW: 3 CORE METRIC CARDS
-          ========================================================================= */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
-        {/* Metric 1: Preparation Coverage */}
-        <Card className="flex flex-col justify-between">
-          <div>
-            <div className="flex items-center justify-between mb-2">
-              <span className="text-xs font-mono uppercase tracking-wider text-brandText-muted">
-                Preparation Coverage
-              </span>
-              <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-accent-soft text-accent">
-                Calibrated
-              </span>
-            </div>
-            <p className="text-xs text-brandText-secondary leading-relaxed">
-              Verified coverage across syllabus topics, weighted by topic importance and evidence confidence.
-            </p>
-          </div>
-
-          <div className="my-5 flex items-center justify-center">
-            <RadialProgress
-              value={readiness?.readinessScore ?? 0}
-              size={130}
-              strokeWidth={9}
-              label="Coverage"
-            />
-          </div>
-
-          <div className="pt-3 border-t border-brandBorder text-xs text-brandText-muted flex items-center justify-between font-mono">
-            <span>Assessed topics:</span>
-            <span className="font-semibold text-brandText-primary">
-              {readiness?.assessedTopicsCount ?? 0} of {readiness?.totalTopicsCount ?? topics.length}
+            <span className="text-brandText-muted tabular-nums">
+              {totalRecordedAttempts} recorded answer{totalRecordedAttempts === 1 ? "" : "s"}
             </span>
           </div>
-        </Card>
+        </PageHeader>
+      </div>
 
-        {/* Metric 2: Weighted Mastery */}
-        <Card className="flex flex-col justify-between">
-          <div>
-            <div className="flex items-center justify-between mb-2">
-              <span className="text-xs font-mono uppercase tracking-wider text-brandText-muted">
-                Weighted Mastery
-              </span>
-              <div className="flex items-center gap-1 text-xs text-accent font-medium">
-                <TrendingUp className="h-3.5 w-3.5" />
-                <span>
-                  {(() => {
-                    const avg = readiness?.averageMastery ?? 0;
-                    if (!readiness?.assessedTopicsCount) return "Untested baseline";
-                    const delta = Math.round(avg - 45);
-                    return `${delta >= 0 ? "+" : ""}${delta}% vs 45% prior`;
-                  })()}
-                </span>
-              </div>
-            </div>
-            <p className="text-xs text-brandText-secondary leading-relaxed">
-              Bayesian proficiency score updated from recent quiz drills with forgetting curve decay.
-            </p>
-          </div>
+      <OnboardingChecklist journey={journey} isSample={isDemo} />
 
-          <div className="my-5 space-y-3">
-            <div className="flex items-baseline gap-2">
-              <span className="text-4xl font-semibold tracking-tight text-brandText-primary font-mono">
-                {Math.round(readiness?.averageMastery ?? 0)}%
-              </span>
-              <span className="text-xs text-brandText-muted font-mono">/ 100 benchmark</span>
-            </div>
-
-            <div className="h-2 w-full rounded-full bg-surface-muted overflow-hidden">
-              <div
-                className="h-full bg-accent rounded-full transition-all duration-700"
-                style={{ width: `${readiness?.averageMastery ?? 0}%` }}
+      {/* Primary Asymmetric Overview: Coverage + Mastery vs Status Breakdown */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        {/* Main Overview Card (7 cols) */}
+        <Card className="lg:col-span-7 flex flex-col justify-between gap-6">
+          <div className="flex flex-col sm:flex-row sm:items-center gap-6">
+            <div className="shrink-0 flex justify-center sm:justify-start">
+              <RadialProgress
+                value={readiness.readinessScore}
+                size={136}
+                strokeWidth={9}
+                label="Coverage"
               />
             </div>
+
+            <div className="space-y-3 flex-1 min-w-0">
+              <div className="space-y-1">
+                <h2 className="text-base font-medium text-brandText-primary">
+                  Preparation coverage
+                </h2>
+                <p className="text-sm text-brandText-secondary leading-relaxed">
+                  Combines how many syllabus topics you have tested with your weighted mastery score. This tracks evidence, not a guaranteed exam grade.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-2 gap-4 pt-2 border-t border-brandBorder">
+                <div>
+                  <p className="text-xs text-brandText-muted">Topics assessed</p>
+                  <p className="text-lg font-medium text-brandText-primary tabular-nums mt-0.5">
+                    {readiness.assessedTopicsCount} of {totalTopicCount}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-xs text-brandText-muted">Weighted mastery</p>
+                  <p className="text-lg font-medium text-brandText-primary tabular-nums mt-0.5">
+                    {readiness.assessedTopicsCount > 0 ? `${Math.round(readiness.averageMastery)}%` : "Not tested"}
+                  </p>
+                </div>
+              </div>
+            </div>
           </div>
 
-          <div className="pt-3 border-t border-brandBorder text-xs text-brandText-muted flex items-center justify-between font-mono">
-            <span>Prior baseline: 45%</span>
-            <span className="text-accent font-medium">Bayesian decay active</span>
+          <div className="space-y-2 pt-4 border-t border-brandBorder">
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-brandText-secondary">Mastery compared to 45% initial prior</span>
+              <span className="font-medium text-accent tabular-nums">
+                {readiness.assessedTopicsCount > 0
+                  ? `${Math.round(readiness.averageMastery - 45) >= 0 ? "+" : ""}${Math.round(readiness.averageMastery - 45)}% from prior`
+                  : "Waiting for first diagnostic"}
+              </span>
+            </div>
+            <ProgressBar
+              value={readiness.assessedTopicsCount > 0 ? readiness.averageMastery : 0}
+              label="Weighted mastery score"
+              variant="accent"
+            />
           </div>
         </Card>
 
-        {/* Metric 3: Topic Status Distribution */}
-        <Card className="flex flex-col justify-between">
-          <div>
-            <div className="flex items-center justify-between mb-2">
-              <span className="text-xs font-mono uppercase tracking-wider text-brandText-muted">
-                Syllabus Status
-              </span>
-              <Link
-                href="/gap-report"
-                className="text-xs text-accent hover:underline inline-flex items-center gap-1 font-medium"
+        {/* Topic Status Distribution (5 cols) */}
+        <Card className="lg:col-span-5 flex flex-col justify-between gap-4">
+          <div className="flex items-center justify-between pb-3 border-b border-brandBorder">
+            <h2 className="text-base font-medium text-brandText-primary">Topic status</h2>
+            <Link
+              href="/gap-report"
+              className="text-xs font-medium text-accent hover:underline inline-flex items-center gap-1"
+            >
+              <span>Learning gaps</span>
+              <ArrowRight className="h-3 w-3" strokeWidth={1.6} />
+            </Link>
+          </div>
+
+          <div className="space-y-2.5 text-sm">
+            {[
+              { label: "Strong (80% and above)", count: counts.strong, dot: "bg-status-success", text: "text-brandText-primary" },
+              { label: "Developing (55–79%)", count: counts.medium, dot: "bg-status-warning", text: "text-brandText-primary" },
+              { label: "Needs work (below 55%)", count: counts.weak, dot: "bg-status-danger", text: "text-status-danger" },
+              { label: "Not assessed yet", count: counts.unassessed, dot: "bg-brandText-muted", text: "text-brandText-muted" },
+            ].map((row) => (
+              <div
+                key={row.label}
+                className="flex items-center justify-between py-1.5 border-b border-brandBorder/60 last:border-b-0"
               >
-                Full report <ArrowRight className="h-3 w-3" />
-              </Link>
+                <span className="inline-flex items-center gap-2 text-brandText-secondary">
+                  <span className={cn("h-2 w-2 rounded-full shrink-0", row.dot)} aria-hidden="true" />
+                  <span>{row.label}</span>
+                </span>
+                <span className={cn("font-medium tabular-nums text-sm", row.text)}>
+                  {row.count}
+                </span>
+              </div>
+            ))}
+          </div>
+
+          {priorityTopics.length > 0 ? (
+            <div className="pt-3 border-t border-brandBorder space-y-1.5">
+              <p className="text-xs text-brandText-muted">Lowest-mastery topics</p>
+              <div className="space-y-1">
+                {priorityTopics.map((t) => (
+                  <Link
+                    key={t.topicId}
+                    href={`/diagnostic?mode=retest&topicId=${encodeURIComponent(t.topicId)}`}
+                    className="flex items-center justify-between gap-2 text-xs hover:text-accent transition-colors py-0.5"
+                  >
+                    <span className="truncate text-brandText-primary hover:text-accent">{t.topicTitle}</span>
+                    <span className="tabular-nums text-brandText-muted shrink-0">
+                      {Math.round(t.masteryScore)}%
+                    </span>
+                  </Link>
+                ))}
+              </div>
             </div>
-            <p className="text-xs text-brandText-secondary leading-relaxed">
-              Categorization based on verified diagnostic assessment accuracy and confidence calibration.
+          ) : (
+            <p className="pt-3 border-t border-brandBorder text-xs text-brandText-muted">
+              Complete a diagnostic session to identify topics that need attention.
             </p>
-          </div>
-
-          <div className="my-4 space-y-2 text-xs">
-            <div className="flex items-center justify-between py-1 border-b border-brandBorder/50">
-              <span className="flex items-center gap-2 text-brandText-secondary">
-                <span className="h-2 w-2 rounded-full bg-accent" />
-                Strong (≥ 80%)
-              </span>
-              <span className="font-mono font-medium text-brandText-primary">{counts.strong} topics</span>
-            </div>
-
-            <div className="flex items-center justify-between py-1 border-b border-brandBorder/50">
-              <span className="flex items-center gap-2 text-brandText-secondary">
-                <span className="h-2 w-2 rounded-full bg-[#C27803]" />
-                Developing (55–79%)
-              </span>
-              <span className="font-mono font-medium text-brandText-primary">{counts.medium} topics</span>
-            </div>
-
-            <div className="flex items-center justify-between py-1 border-b border-brandBorder/50">
-              <span className="flex items-center gap-2 text-brandText-secondary">
-                <span className="h-2 w-2 rounded-full bg-[#B84A39]" />
-                Needs work (&lt; 55%)
-              </span>
-              <span className="font-mono font-medium text-[#B84A39]">{counts.weak} topics</span>
-            </div>
-
-            <div className="flex items-center justify-between py-1">
-              <span className="flex items-center gap-2 text-brandText-muted">
-                <span className="h-2 w-2 rounded-full bg-brandBorder-strong" />
-                Not assessed
-              </span>
-              <span className="font-mono font-medium text-brandText-muted">{counts.unassessed} topics</span>
-            </div>
-          </div>
-
-          <div className="pt-3 border-t border-brandBorder text-xs text-brandText-muted flex items-center justify-between">
-            <span>Priority focus:</span>
-            <span className="text-[#B84A39] font-medium font-mono">
-              {gapReport.blindSpots?.items?.[0]?.topicTitle || (topics.find((t) => t.classification === "weak")?.title) || (isDemo ? "TLB & Page Tables" : "None identified")}
-            </span>
-          </div>
+          )}
         </Card>
       </div>
 
-      {/* =========================================================================
-          ATTENTION BANNER: CRITICAL BLIND SPOT
-          ========================================================================= */}
-      {gapReport.blindSpots?.items?.[0] ? (
-        <div className="p-4 sm:p-5 rounded-card bg-[#FBF5F2] border border-[#E8CFC4] text-brandText-primary space-y-3">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="flex items-start gap-3">
-              <div className="p-2 rounded-control bg-[#F2DDD3] text-[#85553F] shrink-0 mt-0.5">
-                <AlertTriangle className="h-5 w-5" />
-              </div>
-              <div className="space-y-1">
-                <div className="flex items-center gap-2">
-                  <span className="text-[11px] font-mono uppercase tracking-wider font-semibold text-[#85553F]">
-                    Identified Blind Spot
-                  </span>
-                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-[#F2DDD3] text-[#85553F] font-mono">
-                    High Confidence • Incorrect
-                  </span>
-                </div>
-                <h3 className="text-base font-semibold text-brandText-primary">
-                  {gapReport.blindSpots.items[0].topicTitle}
-                </h3>
-                <p className="text-xs sm:text-sm text-brandText-secondary leading-relaxed max-w-3xl">
-                  {gapReport.blindSpots.items[0].remedyAction || gapReport.blindSpots.items[0].evidenceQuote || "Diagnosed conceptual misconception requiring review."}
-                </p>
-              </div>
-            </div>
+      <LearningTimeline timeline={timeline} isSample={isDemo} canStart={topics.length > 0} />
 
-            <Link href="/gap-report" className="shrink-0">
-              <Button variant="secondary" className="border-[#D8BDB2] text-[#85553F] hover:bg-[#F2DDD3]">
-                <span>Inspect in Gap Report</span>
-                <ArrowRight className="h-4 w-4" />
-              </Button>
+      {/* Restrained High-Confidence Mistake Callout */}
+      {primaryBlindSpot && (
+        <div className="rounded-panel border border-[#E5D0C6] bg-warm-soft/50 p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="h-9 w-9 rounded-control bg-warm-soft text-warm flex items-center justify-center shrink-0 mt-0.5">
+              <AlertTriangle className="h-4 w-4" strokeWidth={1.6} />
+            </div>
+            <div className="space-y-1 min-w-0">
+              <p className="text-xs font-medium text-warm">
+                High-confidence mistake to review first
+              </p>
+              <h3 className="text-sm font-medium text-brandText-primary">
+                {primaryBlindSpot.topicTitle}
+              </h3>
+              <p className="text-xs sm:text-sm text-brandText-secondary leading-relaxed max-w-2xl">
+                {primaryBlindSpot.remedyAction}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <Link href={`/diagnostic?mode=retest&topicId=${encodeURIComponent(primaryBlindSpot.topicId)}`}>
+              <Button variant="primary" size="sm">Retest topic</Button>
+            </Link>
+            <Link href="/gap-report">
+              <Button variant="secondary" size="sm">Inspect evidence</Button>
             </Link>
           </div>
         </div>
-      ) : null}
+      )}
 
-      {/* =========================================================================
-          RECOMMENDED WORK TODAY & QUICK ACTIONS
-          ========================================================================= */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        {/* Left 2 Cols: Priority Revision Tasks */}
-        <div className="lg:col-span-2 space-y-4">
-          <Card>
-            <div className="flex items-center justify-between pb-4 border-b border-brandBorder">
-              <div>
-                <h3 className="text-base font-semibold text-brandText-primary flex items-center gap-2">
-                  <CalendarCheck2 className="h-4 w-4 text-accent" />
-                  <span>Today&apos;s Recommended Work</span>
-                </h3>
-                <p className="text-xs text-brandText-secondary mt-0.5">
-                  Micro-revision tasks prioritized by your exam deadline and prerequisite dependencies.
-                </p>
-              </div>
-
-              <Link
-                href="/planner"
-                className="text-xs text-accent hover:underline font-medium inline-flex items-center gap-1"
-              >
-                View full plan <ArrowRight className="h-3 w-3" />
-              </Link>
+      {/* Today's Work + Quick Links */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <Card className="lg:col-span-8 space-y-4">
+          <div className="flex items-center justify-between pb-3 border-b border-brandBorder">
+            <div>
+              <h2 className="text-base font-medium text-brandText-primary">Recommended for today</h2>
+              <p className="text-xs text-brandText-secondary mt-0.5">
+                Next tasks from your study plan, ordered by gap severity and prerequisite depth.
+              </p>
             </div>
 
-            <div className="divide-y divide-brandBorder mt-2">
-              {day1Tasks.length === 0 ? (
-                <div className="py-8 text-center space-y-2">
-                  <p className="text-xs text-brandText-muted">
-                    {topics.length === 0
-                      ? "No study plan yet. Upload course materials to extract topics and build your schedule."
-                      : "All tasks for today completed! Run a diagnostic drill or adjust your study budget."}
-                  </p>
-                  <Link href={topics.length === 0 ? "/materials" : "/diagnostic"}>
-                    <Button variant="secondary" size="sm" className="mt-2">
-                      <span>{topics.length === 0 ? "Upload materials" : "Run diagnostic drill"}</span>
-                      <ArrowRight className="h-3.5 w-3.5" />
-                    </Button>
-                  </Link>
-                </div>
-              ) : (
-                day1Tasks.slice(0, 3).map((task) => {
-                  const isDone = completedTaskIds.includes(task.id);
-                  return (
-                    <div
-                      key={task.id}
-                      className={`py-3.5 flex items-start justify-between gap-4 transition-colors ${
-                        isDone ? "opacity-60" : ""
-                      }`}
-                    >
-                      <div className="flex items-start gap-3">
-                        <button
-                          type="button"
-                          onClick={() => toggleTaskCompletion(task.id)}
-                          className={`mt-0.5 h-4 w-4 rounded border flex items-center justify-center transition-colors ${
-                            isDone
-                              ? "bg-accent border-accent text-white"
-                              : "border-brandBorder-strong hover:border-accent bg-surface"
-                          }`}
-                          aria-label={isDone ? "Mark incomplete" : "Mark complete"}
-                        >
-                          {isDone && <CheckCircle2 className="h-3 w-3 stroke-[2.5]" />}
-                        </button>
+            <Link
+              href="/planner"
+              className="text-xs font-medium text-accent hover:underline inline-flex items-center gap-1 shrink-0"
+            >
+              <span>Full plan</span>
+              <ArrowRight className="h-3 w-3" strokeWidth={1.6} />
+            </Link>
+          </div>
 
-                        <div className="space-y-1">
-                          <div className="flex items-center gap-2">
-                            <span className="text-[10px] font-mono uppercase tracking-wider px-1.5 py-0.5 rounded bg-surface-subtle border border-brandBorder text-brandText-secondary">
-                              {task.taskType.replace("_", " ")}
-                            </span>
-                            <span className="text-[11px] text-brandText-muted font-mono">
-                              {task.allocatedMinutes} mins
-                            </span>
-                          </div>
-                          <h4
-                            className={`text-sm font-medium ${
-                              isDone ? "line-through text-brandText-muted" : "text-brandText-primary"
-                            }`}
-                          >
-                            {task.title}
-                          </h4>
-                          <p className="text-xs text-brandText-secondary line-clamp-1">
-                            {task.description}
-                          </p>
+          {day1Tasks.length === 0 ? (
+            <EmptyState
+              icon={CalendarCheck2}
+              title={topics.length === 0 ? "No study plan yet" : "No tasks scheduled for today"}
+              description={
+                topics.length === 0
+                  ? "Upload a syllabus in Course materials to extract topics and generate your revision plan."
+                  : "Open your study plan to adjust your daily time budget and schedule upcoming tasks."
+              }
+              action={
+                <Link href={topics.length === 0 ? "/materials" : "/planner"}>
+                  <Button variant="secondary" size="sm">
+                    {topics.length === 0 ? "Go to course materials" : "Open study plan"}
+                  </Button>
+                </Link>
+              }
+            />
+          ) : (
+            <ul className="divide-y divide-brandBorder">
+              {day1Tasks.slice(0, 3).map((task) => {
+                const isDone = task.status === "completed" || completedTaskIds.includes(task.id);
+                return (
+                  <li key={task.id} className="py-3.5 flex items-start justify-between gap-4">
+                    <div className="flex items-start gap-3 min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => toggleTaskCompletion(task.id)}
+                        aria-label={isDone ? `Mark "${task.title}" incomplete` : `Mark "${task.title}" complete`}
+                        aria-pressed={isDone}
+                        className={cn(
+                          "mt-0.5 h-5 w-5 rounded border flex items-center justify-center shrink-0 transition-colors",
+                          isDone
+                            ? "bg-status-success border-status-success text-white"
+                            : "border-brandBorder-strong bg-surface hover:border-accent"
+                        )}
+                      >
+                        {isDone && <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={2.2} />}
+                      </button>
+
+                      <div className="space-y-1 min-w-0">
+                        <p
+                          className={cn(
+                            "text-sm font-medium leading-snug",
+                            isDone ? "text-brandText-muted line-through" : "text-brandText-primary"
+                          )}
+                        >
+                          {task.title}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-2 text-xs text-brandText-muted">
+                          <span className="capitalize">{task.taskType.replace(/_/g, " ")}</span>
+                          <span>·</span>
+                          <span className="tabular-nums">{task.allocatedMinutes} min</span>
+                          {task.citationReference && (
+                            <>
+                              <span>·</span>
+                              <span className="truncate">{task.citationReference}</span>
+                            </>
+                          )}
+                          {isDone && (
+                            <span className="text-status-success font-medium">Completed</span>
+                          )}
                         </div>
                       </div>
-
-                      <Link href="/planner">
-                        <Button variant="quiet" size="sm" className="shrink-0 text-accent">
-                          <span>Start</span>
-                          <ArrowRight className="h-3 w-3" />
-                        </Button>
-                      </Link>
                     </div>
-                  );
-                })
-              )}
-            </div>
-          </Card>
-        </div>
 
-        {/* Right 1 Col: Quick Portals */}
-        <div className="space-y-4">
-          <Card>
-            <h3 className="text-sm font-semibold text-brandText-primary pb-3 border-b border-brandBorder">
-              Core Study Tools
-            </h3>
+                    <Link href="/planner" className="shrink-0">
+                      <Button variant="quiet" size="sm" className="text-accent">
+                        Open
+                      </Button>
+                    </Link>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </Card>
 
-            <div className="divide-y divide-brandBorder">
-              <Link
-                href="/diagnostic"
-                className="py-3 flex items-center justify-between group hover:text-accent transition-colors"
-              >
-                <div className="flex items-center gap-3">
-                  <div className="p-2 rounded-control bg-accent-soft text-accent">
-                    <Stethoscope className="h-4 w-4" />
+        <Card className="lg:col-span-4 space-y-2">
+          <h2 className="text-base font-medium text-brandText-primary pb-3 border-b border-brandBorder">
+            Workspace areas
+          </h2>
+          <nav aria-label="Workspace shortcuts" className="divide-y divide-brandBorder">
+            {[
+              { href: "/study", title: "Study hub", sub: "Focus timer, due cards and next actions", icon: Target },
+              { href: "/materials", title: "Course materials", sub: "Documents and 3D prerequisite map", icon: FolderGit2 },
+              { href: "/diagnostic", title: "Diagnostic lab", sub: "Confidence-coupled questions", icon: Stethoscope },
+              { href: "/gap-report", title: "Learning gaps", sub: "Calibration and source ledger", icon: BarChart3 },
+              { href: "/planner", title: "Study plan", sub: "Time-bounded revision schedule", icon: CalendarCheck2 },
+            ].map((item) => {
+              const Icon = item.icon;
+              return (
+                <Link
+                  key={item.href}
+                  href={item.href}
+                  className="py-3 flex items-center justify-between gap-3 group"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="h-8 w-8 rounded-control bg-surface-subtle border border-brandBorder flex items-center justify-center text-brandText-secondary group-hover:text-accent shrink-0">
+                      <Icon className="h-4 w-4" strokeWidth={1.6} />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium text-brandText-primary group-hover:text-accent transition-colors">
+                        {item.title}
+                      </p>
+                      <p className="text-xs text-brandText-muted truncate">{item.sub}</p>
+                    </div>
                   </div>
-                  <div>
-                    <h4 className="text-xs font-semibold text-brandText-primary group-hover:text-accent">
-                      Diagnostic Lab
-                    </h4>
-                    <p className="text-[11px] text-brandText-muted">Confidence-coupled assessments</p>
-                  </div>
-                </div>
-                <ChevronRight className="h-4 w-4 text-brandText-muted group-hover:text-accent group-hover:translate-x-0.5 transition" />
-              </Link>
-
-              <Link
-                href="/gap-report"
-                className="py-3 flex items-center justify-between group hover:text-accent transition-colors"
-              >
-                <div className="flex items-center gap-3">
-                  <div className="p-2 rounded-control bg-surface-subtle text-brandText-secondary border border-brandBorder">
-                    <BarChart3 className="h-4 w-4" />
-                  </div>
-                  <div>
-                    <h4 className="text-xs font-semibold text-brandText-primary group-hover:text-accent">
-                      Learning Gaps
-                    </h4>
-                    <p className="text-[11px] text-brandText-muted">Mastery matrix & verified citations</p>
-                  </div>
-                </div>
-                <ChevronRight className="h-4 w-4 text-brandText-muted group-hover:text-accent group-hover:translate-x-0.5 transition" />
-              </Link>
-
-              <Link
-                href="/materials"
-                className="py-3 flex items-center justify-between group hover:text-accent transition-colors"
-              >
-                <div className="flex items-center gap-3">
-                  <div className="p-2 rounded-control bg-surface-subtle text-brandText-secondary border border-brandBorder">
-                    <FolderGit2 className="h-4 w-4" />
-                  </div>
-                  <div>
-                    <h4 className="text-xs font-semibold text-brandText-primary group-hover:text-accent">
-                      Course Materials & Graph
-                    </h4>
-                    <p className="text-[11px] text-brandText-muted">Source documents & topic map</p>
-                  </div>
-                </div>
-                <ChevronRight className="h-4 w-4 text-brandText-muted group-hover:text-accent group-hover:translate-x-0.5 transition" />
-              </Link>
-
-              <Link
-                href="/planner"
-                className="py-3 flex items-center justify-between group hover:text-accent transition-colors"
-              >
-                <div className="flex items-center gap-3">
-                  <div className="p-2 rounded-control bg-surface-subtle text-brandText-secondary border border-brandBorder">
-                    <CalendarCheck2 className="h-4 w-4" />
-                  </div>
-                  <div>
-                    <h4 className="text-xs font-semibold text-brandText-primary group-hover:text-accent">
-                      Revision Planner
-                    </h4>
-                    <p className="text-[11px] text-brandText-muted">Adaptive schedule & time budget</p>
-                  </div>
-                </div>
-                <ChevronRight className="h-4 w-4 text-brandText-muted group-hover:text-accent group-hover:translate-x-0.5 transition" />
-              </Link>
-            </div>
-          </Card>
-        </div>
+                  <ChevronRight className="h-4 w-4 text-brandText-muted group-hover:text-accent shrink-0" strokeWidth={1.6} />
+                </Link>
+              );
+            })}
+          </nav>
+        </Card>
       </div>
     </div>
   );

@@ -26,6 +26,7 @@ import { CopilotDrawer } from "@/components/copilot-drawer";
 import { CommandPalette } from "@/components/command-palette";
 import { useFocusHeartbeat } from "@/hooks/use-focus-heartbeat";
 import { GapLensMark, InlineNotice, Button } from "@/components/ui/design-system";
+import { OPEN_COURSE_SETTINGS_EVENT } from "@/lib/ui-events";
 
 const NAV_ITEMS = [
   { href: "/study", label: "Study hub", icon: Target },
@@ -104,6 +105,18 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       setSettingsMinutes(workspace.daily_study_minutes || 60);
     }
   }, [workspace]);
+
+  // Pages (e.g. the onboarding checklist) can ask to open course settings.
+  useEffect(() => {
+    if (isPublicRoute || !isLoggedIn) return;
+    const open = () => {
+      setSettingsError(null);
+      setMobileMenuOpen(false);
+      setSettingsOpen(true);
+    };
+    window.addEventListener(OPEN_COURSE_SETTINGS_EVENT, open);
+    return () => window.removeEventListener(OPEN_COURSE_SETTINGS_EVENT, open);
+  }, [isPublicRoute, isLoggedIn]);
 
   // ⌘K / Ctrl+K toggles the command palette on signed-in pages
   useEffect(() => {
