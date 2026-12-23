@@ -17,11 +17,13 @@ import {
   Settings,
   Plus,
   BookOpen,
+  Search,
   Target,
 } from "lucide-react";
 import { useWorkspace } from "@/components/workspace-context";
 import { cn } from "@/lib/utils";
 import { CopilotDrawer } from "@/components/copilot-drawer";
+import { CommandPalette } from "@/components/command-palette";
 import { useFocusHeartbeat } from "@/hooks/use-focus-heartbeat";
 import { GapLensMark, InlineNotice, Button } from "@/components/ui/design-system";
 
@@ -73,6 +75,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [newCourseOpen, setNewCourseOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   useFocusHeartbeat(isLoggedIn ? profile?.id : null, workspace?.id);
 
   const [newCourseTitle, setNewCourseTitle] = useState("");
@@ -101,6 +104,20 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       setSettingsMinutes(workspace.daily_study_minutes || 60);
     }
   }, [workspace]);
+
+  // ⌘K / Ctrl+K toggles the command palette on signed-in pages
+  useEffect(() => {
+    if (isPublicRoute || !isLoggedIn) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setMobileMenuOpen(false);
+        setPaletteOpen((open) => !open);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isPublicRoute, isLoggedIn]);
 
   // Escape key closes active mobile drawer or modal
   useEffect(() => {
@@ -358,6 +375,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setPaletteOpen(true)}
+              aria-label="Search and jump (Command K)"
+              aria-keyshortcuts="Meta+K Control+K"
+              className="inline-flex items-center gap-2 h-8 px-2.5 sm:pr-1.5 rounded-control border border-brandBorder bg-surface text-xs text-brandText-muted hover:border-brandBorder-strong hover:text-brandText-primary transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2"
+            >
+              <Search className="h-3.5 w-3.5" strokeWidth={1.6} aria-hidden="true" />
+              <span className="hidden md:inline">Search</span>
+              <kbd className="hidden md:inline font-mono text-[10px] border border-brandBorder rounded px-1 py-px bg-surface-subtle">⌘K</kbd>
+            </button>
             <Button
               type="button"
               variant="secondary"
@@ -511,6 +539,20 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
         </div>
       )}
+
+      {/* 3b. Command palette */}
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        onOpenSettings={() => {
+          setSettingsError(null);
+          setSettingsOpen(true);
+        }}
+        onNewCourse={() => {
+          setNewCourseError(null);
+          setNewCourseOpen(true);
+        }}
+      />
 
       {/* 4. Unified Study Copilot Drawer */}
       <CopilotDrawer
